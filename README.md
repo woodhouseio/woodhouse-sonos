@@ -23,9 +23,9 @@ task test
 
 ## Where it has got to
 
-Finding players, reading the household's grouping, and reading playback state.
-Everything that changes anything - transport, volume, grouping - and the event
-subscriptions that make state arrive on its own are still to come.
+Finding players, reading the household's grouping and playback state, and
+subscribing to changes so they arrive on their own. Everything that changes
+anything - transport, volume, grouping - is still to come.
 
 ```
 $ sonosctl discover
@@ -44,7 +44,17 @@ $ sonosctl state
 GROUP    STATE            SOURCE    VOLUME  POSITION  NOW PLAYING
 Bedroom  PLAYING          radio     36      24:49     Rain
 Kitchen  PAUSED_PLAYBACK  line-in   35                Spotify
+
+$ sonosctl -for 20s watch
+23:12:25  Bedroom  AVTransport       PLAYING  Rain
+23:12:25  Bedroom  RenderingControl  volume 36
+23:12:25  Kitchen  AVTransport       PLAYING  Kid Drama - In Mind
+23:13:07  Kitchen  AVTransport       PLAYING  Naibu - Achille
 ```
+
+Flags go before the command. `watch -for 20s` would leave the flag unparsed,
+so a command that takes no arguments rejects them rather than quietly waiting
+on a default nobody asked for.
 
 `sonosctl describe <host>` does the same for one known address, skipping
 multicast entirely. That path matters: multicast does not cross VLANs, wifi
@@ -118,6 +128,34 @@ without:
   `GroupRenderingControl` holds the level the whole group moves around;
   `RenderingControl` holds each room's own. Both read the same on a group of
   one.
+
+## Event notes
+
+`sonos.Listener` subscribes over GENA: the player is handed a callback URL and
+POSTs a `NOTIFY` to it whenever something changes. State arrives in
+milliseconds instead of on the next sweep, and a household of any size costs
+nothing while it is quiet.
+
+- **The callback has to be reachable from the player.** The listener serves on
+  an ephemeral port on every interface, and the callback host is the address
+  this machine has *on the route to that player*, taken from the routing table
+  rather than assumed - a bridge host with a VPN up would otherwise hand out an
+  address the speaker cannot answer. A bridge behind NAT from its own speakers
+  cannot use eventing at all.
+- **Subscriptions expire and must be renewed.** Players grant an hour; renewal
+  goes out at half that, so one failure is not enough to lose the subscription.
+  A player that has rebooted answers a renewal `412 Precondition Failed`, which
+  is the cue to subscribe afresh rather than to give up - the same event
+  `X-RINCON-BOOTSEQ` announces from the other direction.
+- **Unsubscribing on the way out matters.** A player holds a dead subscription
+  for its full timeout, retrying a callback nobody is listening on.
+- **Events carry only what changed.** `AVTransport` and `RenderingControl` wrap
+  it in a `LastChange` document, doubly escaped, keyed by instance - always 0.
+  `ZoneGroupTopology` instead sends the whole household document, so a grouping
+  change needs no follow-up read. `SEQ` counts from 0 per subscription; a gap
+  means an event was missed and the state should be re-read.
+- **Volume arrives per channel.** `Master` is the room's volume; `LF` and `RF`
+  only mean anything on a stereo pair and must not overwrite it.
 
 Two extras fall out of the topology document: `VanishedDevices` names players the
 household remembers but cannot reach, which is how a switched-off speaker keeps

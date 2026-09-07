@@ -9,9 +9,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -26,15 +29,17 @@ Commands:
   describe <host>        describe the player at an address, without multicast
   topology               show the household's players and how they are grouped
   state                  what every group is playing, and how loud
+  watch                  subscribe to every player and print changes as they happen
 
 Flags:
 `
 
 func main() {
 	var (
-		host    = flag.String("host", "", "player to ask, e.g. 192.0.2.10 (default: whichever answers a search first)")
-		timeout = flag.Duration("timeout", discovery.DefaultSearchTimeout, "how long to listen for replies to a search")
-		asJSON  = flag.Bool("json", false, "print as JSON")
+		host     = flag.String("host", "", "player to ask, e.g. 192.0.2.10 (default: whichever answers a search first)")
+		timeout  = flag.Duration("timeout", discovery.DefaultSearchTimeout, "how long to listen for replies to a search")
+		asJSON   = flag.Bool("json", false, "print as JSON")
+		watchFor = flag.Duration("for", 0, "how long to watch for; zero waits for an interrupt")
 	)
 	flag.Usage = func() {
 		fmt.Fprint(flag.CommandLine.Output(), usage)
@@ -62,9 +67,16 @@ func main() {
 		}
 		err = describe(ctx, args[0], *asJSON)
 	case "topology":
+		refuseArgs(command, args)
 		err = showTopology(ctx, *host, *timeout, *asJSON)
 	case "state":
+		refuseArgs(command, args)
 		err = showState(ctx, *host, *timeout, *asJSON)
+	case "watch":
+		refuseArgs(command, args)
+		// Watching has no natural end, so it gets no deadline: it runs
+		// until interrupted, or until -for elapses.
+		err = watch(*host, *timeout, *watchFor)
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n", command)
 		flag.Usage()
@@ -74,6 +86,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// refuseArgs rejects anything trailing a command that takes none.
+//
+// The flag package stops parsing at the first non-flag word, so "watch -for
+// 20s" leaves the flag unparsed and the command waiting forever on a default
+// it was never given. Failing is better than obeying something else than what
+// was typed.
+func refuseArgs(command string, args []string) {
+	if len(args) == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "error: %s takes no arguments, got %q; flags go before the command\n",
+		command, strings.Join(args, " "))
+	os.Exit(2)
 }
 
 func discover(ctx context.Context, timeout time.Duration, asJSON bool) error {
@@ -239,6 +266,140 @@ func showState(ctx context.Context, host string, timeout time.Duration, asJSON b
 		}
 	}
 	return w.Flush()
+}
+
+// watch subscribes to every player in the household and prints what they push.
+//
+// Each player is subscribed to for its own transport and volume, and one is
+// subscribed to for the topology, which it reports for the whole household.
+func watch(host string, timeout, watchFor time.Duration) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if watchFor > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, watchFor)
+		defer cancel()
+	}
+
+	if host == "" {
+		var err error
+		host, err = anyPlayer(ctx, timeout)
+		if err != nil {
+			return err
+		}
+	}
+	topology, err := sonos.New(host).Topology(ctx)
+	if err != nil {
+		return err
+	}
+
+	// Events name the player by address, so the rooms have to be looked up
+	// from the topology to print anything a person can read.
+	rooms := make(map[string]string)
+	for _, group := range topology.Groups {
+		for _, member := range group.Members {
+			rooms[member.Address] = member.ZoneName
+		}
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	var mu sync.Mutex
+	listener := sonos.NewListener(func(event *sonos.Event) {
+		// Events arrive from several players at once, and a tabwriter is
+		// not safe to share.
+		mu.Lock()
+		defer mu.Unlock()
+		room := rooms[event.Address]
+		if room == "" {
+			room = event.Address
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
+			time.Now().Format("15:04:05"), room, serviceName(event.Service), describeEvent(event))
+		w.Flush()
+	})
+	if err := listener.Start(); err != nil {
+		return err
+	}
+	defer listener.Close()
+
+	subscribed := 0
+	for _, player := range topology.Players() {
+		for _, service := range []sonos.Service{sonos.AVTransport, sonos.RenderingControl} {
+			if _, err := listener.Subscribe(ctx, player.Address, service); err != nil {
+				return err
+			}
+			subscribed++
+		}
+	}
+	// One topology subscription covers the household; every player would
+	// report the same changes.
+	if _, err := listener.Subscribe(ctx, host, sonos.ZoneGroupTopology); err != nil {
+		return err
+	}
+	subscribed++
+
+	fmt.Fprintf(os.Stderr, "watching %d subscriptions on port %d; interrupt to stop\n",
+		subscribed, listener.Port())
+	<-ctx.Done()
+	return nil
+}
+
+// describeEvent picks out what changed. Players send only what moved, so an
+// event usually holds one or two fields worth printing.
+func describeEvent(event *sonos.Event) string {
+	var parts []string
+	if state, ok := event.TransportState(); ok {
+		parts = append(parts, string(state))
+	}
+	if metadata, ok := event.TrackMetadata(); ok {
+		switch {
+		case metadata.StreamContent != "":
+			parts = append(parts, metadata.StreamContent)
+		case metadata.Artist != "":
+			parts = append(parts, metadata.Artist+" - "+metadata.Title)
+		case metadata.Title != "":
+			parts = append(parts, metadata.Title)
+		}
+	}
+	if volume, ok := event.Volume(); ok {
+		parts = append(parts, "volume "+strconv.Itoa(volume))
+	}
+	if muted, ok := event.Muted(); ok && muted {
+		parts = append(parts, "muted")
+	}
+	if topology, ok := event.Topology(); ok {
+		names := make([]string, 0, len(topology.Groups))
+		for _, group := range topology.Groups {
+			names = append(names, group.Name())
+		}
+		sort.Strings(names)
+		parts = append(parts, "groups: "+strings.Join(names, ", "))
+	}
+	if len(parts) == 0 {
+		// Nothing recognised: name the fields that changed, which is how
+		// anything still unhandled gets noticed.
+		keys := make([]string, 0, len(event.Values))
+		for key := range event.Values {
+			keys = append(keys, key)
+		}
+		if len(keys) == 0 {
+			for key := range event.Properties {
+				keys = append(keys, key)
+			}
+		}
+		sort.Strings(keys)
+		return strings.Join(keys, " ")
+	}
+	return strings.Join(parts, "  ")
+}
+
+// serviceName shortens a service type for display, e.g. "AVTransport".
+func serviceName(service sonos.Service) string {
+	fields := strings.Split(service.Type, ":")
+	if len(fields) < 4 {
+		return service.Type
+	}
+	return fields[3]
 }
 
 func volumeText(volume int, muted bool) string {
