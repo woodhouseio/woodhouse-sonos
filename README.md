@@ -23,13 +23,22 @@ task test
 
 ## Where it has got to
 
-Discovery only. Everything below it - transport control, volume, groups,
-events - is still to come.
+Finding players and reading the household's grouping. Everything that changes
+anything - transport, volume, grouping - and the event subscriptions that make
+state arrive on its own are still to come.
 
 ```
 $ sonosctl discover
 ROOM        ADDRESS            MODEL               VERSION     ID
 Kitchen     192.0.2.10:1400    Sonos One SL (S18)  84.1-60110  RINCON_000ABBCCDDEE01400
+
+$ sonosctl topology
+Lounge + 1
+  Lounge   192.0.2.11:1400  coordinator  stereo pair
+  Lounge   192.0.2.12:1400  bonded
+  Bedroom  192.0.2.13:1400               battery 100% charging
+Kitchen
+  Kitchen  192.0.2.10:1400  coordinator
 ```
 
 `sonosctl describe <host>` does the same for one known address, skipping
@@ -55,5 +64,29 @@ interesting.
   boot sequence is the signal that they are gone and need renewing.
 - Bonded players answer the search like any other: a sub, or the two surrounds
   of a home theatre set, each show up as their own player. They should not
-  become their own woodhouse devices. Telling them apart needs the zone group
-  topology, which is the next step.
+  become their own woodhouse devices. The topology is what tells them apart.
+
+## Topology notes
+
+`GetZoneGroupState` on any one player returns the whole household, so a single
+reachable player is enough to enumerate the rest - including any that a search
+missed. It is the source of truth for three things a bridge cannot work
+without:
+
+- **Names.** `ZoneName` follows a rename at once; the `roomName` in a player's
+  own description document can still be the old one hours later. Observed on a
+  renamed Roam, which discovery called by its factory name while the topology
+  already called it by its room. The topology wins.
+- **Which players are real.** Bonded players carry `Invisible="1"`, and a home
+  theatre's satellites are nested inside their player. Only the visible ones
+  should become woodhouse devices.
+- **Where control goes.** Every player sits in a group, alone or not, and only
+  the coordinator answers usefully to play, pause or a track change. Group IDs
+  change whenever grouping does, so nothing may be keyed on them - the player's
+  RINCON is the stable identity.
+
+Two extras fall out of the same document: `VanishedDevices` names players the
+household remembers but cannot reach, which is how a switched-off speaker keeps
+its woodhouse device instead of disappearing; and portables report battery in
+the `MoreInfo` attribute (`BattPct`, `BattChg`, `BattTmp`) rather than through
+any service of their own.

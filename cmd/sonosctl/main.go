@@ -9,10 +9,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/jimjibone/woodhouse-sonos/discovery"
+	"github.com/jimjibone/woodhouse-sonos/sonos"
 )
 
 const usage = `usage: sonosctl [flags] [command [args]]
@@ -20,14 +23,16 @@ const usage = `usage: sonosctl [flags] [command [args]]
 Commands:
   discover               find Sonos players on the network (default)
   describe <host>        describe the player at an address, without multicast
+  topology               show the household's players and how they are grouped
 
 Flags:
 `
 
 func main() {
 	var (
+		host    = flag.String("host", "", "player to ask, e.g. 192.0.2.10 (default: whichever answers a search first)")
 		timeout = flag.Duration("timeout", discovery.DefaultSearchTimeout, "how long to listen for replies to a search")
-		asJSON  = flag.Bool("json", false, "print players as JSON")
+		asJSON  = flag.Bool("json", false, "print as JSON")
 	)
 	flag.Usage = func() {
 		fmt.Fprint(flag.CommandLine.Output(), usage)
@@ -54,6 +59,8 @@ func main() {
 			os.Exit(2)
 		}
 		err = describe(ctx, args[0], *asJSON)
+	case "topology":
+		err = showTopology(ctx, *host, *timeout, *asJSON)
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n", command)
 		flag.Usage()
@@ -73,7 +80,7 @@ func discover(ctx context.Context, timeout time.Duration, asJSON bool) error {
 	if len(players) == 0 {
 		return fmt.Errorf("no Sonos players answered in %s", timeout)
 	}
-	return show(players, asJSON)
+	return showPlayers(players, asJSON)
 }
 
 func describe(ctx context.Context, host string, asJSON bool) error {
@@ -81,14 +88,89 @@ func describe(ctx context.Context, host string, asJSON bool) error {
 	if err != nil {
 		return err
 	}
-	return show([]discovery.Player{*player}, asJSON)
+	return showPlayers([]discovery.Player{*player}, asJSON)
 }
 
-func show(players []discovery.Player, asJSON bool) error {
+// showTopology asks one player for the whole household. Any player answers for
+// all of them, so the one that is asked only has to be reachable.
+func showTopology(ctx context.Context, host string, timeout time.Duration, asJSON bool) error {
+	if host == "" {
+		var err error
+		host, err = anyPlayer(ctx, timeout)
+		if err != nil {
+			return err
+		}
+	}
+
+	topology, err := sonos.New(host).Topology(ctx)
+	if err != nil {
+		return err
+	}
 	if asJSON {
-		encoder := json.NewEncoder(os.Stdout)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(players)
+		return encode(topology)
+	}
+
+	// Players answer in whatever order they please, so sort for output that
+	// can be compared between runs.
+	groups := topology.Groups
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Name() < groups[j].Name() })
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	for _, group := range groups {
+		fmt.Fprintf(w, "%s\t\t\n", group.Name())
+		for _, member := range group.Members {
+			role := ""
+			switch {
+			case member.ID == group.Coordinator:
+				role = "coordinator"
+			case member.Invisible:
+				role = "bonded"
+			}
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n",
+				member.ZoneName, member.Address, role, extras(member))
+		}
+	}
+	for _, vanished := range topology.Vanished {
+		fmt.Fprintf(w, "%s\t\t(vanished)\t%s\n", vanished.ZoneName, vanished.Reason)
+	}
+	return w.Flush()
+}
+
+// extras is the per-player detail worth seeing while working the protocol out:
+// battery on a portable, and how a bonded set is wired up.
+func extras(member sonos.Member) string {
+	var parts []string
+	if battery := member.Battery; battery != nil {
+		state := "on battery"
+		if battery.Charging {
+			state = "charging"
+		}
+		parts = append(parts, fmt.Sprintf("battery %d%% %s", battery.Percent, state))
+	}
+	if member.ChannelMapSet != "" {
+		parts = append(parts, "stereo pair")
+	}
+	if len(member.Satellites) > 0 {
+		parts = append(parts, fmt.Sprintf("%d satellites", len(member.Satellites)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// anyPlayer finds one reachable player to ask about the household.
+func anyPlayer(ctx context.Context, timeout time.Duration) (string, error) {
+	players, err := discovery.Search(ctx, timeout)
+	if err != nil {
+		return "", err
+	}
+	if len(players) == 0 {
+		return "", fmt.Errorf("no Sonos players answered in %s; give -host instead", timeout)
+	}
+	return players[0].Address, nil
+}
+
+func showPlayers(players []discovery.Player, asJSON bool) error {
+	if asJSON {
+		return encode(players)
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -122,4 +204,10 @@ func model(player discovery.Player) string {
 		return player.ModelName
 	}
 	return fmt.Sprintf("%s (%s)", player.ModelName, player.ModelNumber)
+}
+
+func encode(value any) error {
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(value)
 }
