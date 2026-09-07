@@ -23,9 +23,9 @@ task test
 
 ## Where it has got to
 
-Finding players and reading the household's grouping. Everything that changes
-anything - transport, volume, grouping - and the event subscriptions that make
-state arrive on its own are still to come.
+Finding players, reading the household's grouping, and reading playback state.
+Everything that changes anything - transport, volume, grouping - and the event
+subscriptions that make state arrive on its own are still to come.
 
 ```
 $ sonosctl discover
@@ -39,6 +39,11 @@ Lounge + 1
   Bedroom  192.0.2.13:1400               battery 100% charging
 Kitchen
   Kitchen  192.0.2.10:1400  coordinator
+
+$ sonosctl state
+GROUP    STATE            SOURCE    VOLUME  POSITION  NOW PLAYING
+Bedroom  PLAYING          radio     36      24:49     Rain
+Kitchen  PAUSED_PLAYBACK  line-in   35                Spotify
 ```
 
 `sonosctl describe <host>` does the same for one known address, skipping
@@ -85,7 +90,36 @@ without:
   change whenever grouping does, so nothing may be keyed on them - the player's
   RINCON is the stable identity.
 
-Two extras fall out of the same document: `VanishedDevices` names players the
+## State notes
+
+`sonosctl state` reads each group's coordinator: `GetTransportInfo`,
+`GetPositionInfo`, `GetMediaInfo`, `GetVolume`, `GetMute`, plus
+`GetGroupVolume`. All reads, none of them touch playback.
+
+- **`NOT_IMPLEMENTED` is an answer.** Players return it for the position and
+  the metadata of anything that has no position to report - an analogue line-in
+  and, observed here, a Spotify Connect session (`x-sonos-vli:`). That is not
+  the same as being at 0:00 of a zero-length track, so `Position.Timed` says
+  which it is. An endless stream is the other way round: a real `0:00:00`
+  length that is genuinely playing.
+- **What is playing hides in three different places.** A queued track has
+  `dc:title` and `dc:creator`; a station puts its name in the media metadata
+  and the current track in `r:streamContent`; a line-in has nothing at all.
+  `State.NowPlaying()` looks in that order.
+- **The source is only knowable from the URI scheme.** `x-rincon-queue:` is the
+  queue, `x-sonosapi-*` a station, `x-sonos-vli:` and `x-rincon-stream:` a line
+  in, `x-sonos-htastream:` the TV. `x-rincon:` means the player is following
+  another one, so its own transport is worthless and the coordinator has to be
+  asked.
+- **Album art comes back as a path, not a URL** (`/getaa?...`), and is resolved
+  against the player's own address. Art from a streaming service arrives
+  absolute and is left alone.
+- **Group volume and player volume are separate services.**
+  `GroupRenderingControl` holds the level the whole group moves around;
+  `RenderingControl` holds each room's own. Both read the same on a group of
+  one.
+
+Two extras fall out of the topology document: `VanishedDevices` names players the
 household remembers but cannot reach, which is how a switched-off speaker keeps
 its woodhouse device instead of disappearing; and portables report battery in
 the `MoreInfo` attribute (`BattPct`, `BattChg`, `BattTmp`) rather than through

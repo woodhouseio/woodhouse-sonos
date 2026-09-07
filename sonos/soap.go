@@ -50,6 +50,33 @@ var ZoneGroupTopology = Service{
 	EventPath:   "/ZoneGroupTopology/Event",
 }
 
+// AVTransport is playback: what is playing, where it has got to, and the
+// commands that change either. It answers for the group, so only the
+// coordinator's is worth asking.
+var AVTransport = Service{
+	Type:        "urn:schemas-upnp-org:service:AVTransport:1",
+	ControlPath: "/MediaRenderer/AVTransport/Control",
+	EventPath:   "/MediaRenderer/AVTransport/Event",
+}
+
+// RenderingControl is one player's own volume, mute and tone controls. Every
+// player in a group keeps its own, which is what makes a group's balance
+// adjustable room by room.
+var RenderingControl = Service{
+	Type:        "urn:schemas-upnp-org:service:RenderingControl:1",
+	ControlPath: "/MediaRenderer/RenderingControl/Control",
+	EventPath:   "/MediaRenderer/RenderingControl/Event",
+}
+
+// GroupRenderingControl is the volume of a whole group at once, held by the
+// coordinator. Setting it moves every member while keeping their relative
+// levels, which is not something the per-player service can do.
+var GroupRenderingControl = Service{
+	Type:        "urn:schemas-upnp-org:service:GroupRenderingControl:1",
+	ControlPath: "/MediaRenderer/GroupRenderingControl/Control",
+	EventPath:   "/MediaRenderer/GroupRenderingControl/Event",
+}
+
 // Client talks to one player.
 type Client struct {
 	// Address is the player's host:port.
