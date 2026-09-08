@@ -1,0 +1,135 @@
+# Plan
+
+Where this is going, and what is left. Done so far: discovery, zone group
+topology, read-only state, GENA event subscriptions, and control. All of it
+exercised against real speakers.
+
+The order below is deliberate - each phase is usable on its own, and each one
+answers a question the next depends on.
+
+## Phase 1: control - done
+
+The write side of the same three services, in `sonos`.
+
+- **AVTransport**: `Play`, `Pause`, `Stop`, `Next`, `Previous`, `Seek` (by
+  `REL_TIME` and `TRACK_NR`), `SetPlayMode` for shuffle and repeat.
+- **RenderingControl**: `SetVolume`, `SetRelativeVolume`, `SetMute`.
+- **GroupRenderingControl**: `SetGroupVolume`, `SetRelativeGroupVolume`,
+  `SetGroupMute` - the level a whole group moves around, which the per-player
+  service cannot do.
+- **Everything transport-related goes to the coordinator.** A member accepts
+  the call and does nothing useful with it, so the client should take the group
+  from the topology rather than trusting the caller to have picked right.
+- **Faults are the interesting part.** `701` is "transition not available",
+  which is what a stopped queue or a line-in answers to `Next`. These need to
+  come back as something a bridge can act on, not just an error string.
+- `sonosctl play|pause|next|volume` to drive it by hand.
+
+Done: the writes live in `sonos/control.go` and `sonos/volume.go`, with
+`Client.Coordinator` taking the group from the topology so a transport call
+cannot land on a member. Faults carry sentinel errors, so
+`errors.Is(err, sonos.ErrTransitionNotAvailable)` tells "nothing to skip to"
+apart from a speaker that is not answering. `sonosctl -room <name>` drives it
+by hand: `play`, `pause`, `stop`, `next`, `prev`, `seek`, `playmode`, `volume`,
+`groupvolume`, `mute`, `groupmute`. Every action has a success test and a fault
+test.
+
+Two things the live run turned up, worth keeping for the phases that follow.
+Setting shuffle has to read the current mode first, or it clobbers repeat - the
+six-value enum conflates them, and `SHUFFLE` means shuffle *and* repeat all.
+And `seek track N` indexes the *shuffled* order, so restoring a saved position
+only works once the play mode is back.
+
+**Live testing needs care.** These are the speakers in the house. Nominate one
+player, save its volume and transport state first, restore after. Never touch a
+player that is playing to someone.
+
+## Phase 2: grouping
+
+Grouping is control, but it is a different model and worth separating.
+
+- **Join**: `SetAVTransportURI("x-rincon:" + coordinatorID)` on the player that
+  is joining.
+- **Leave**: `BecomeCoordinatorOfStandaloneGroup` on the player that is
+  leaving.
+- Group membership changes arrive as a `ZoneGroupTopology` event, so the model
+  updates itself without a follow-up read.
+- Open question: what a group looks like in woodhouse. A device per room is the
+  obvious mapping, but then "play in the kitchen and the bedroom together" has
+  nowhere to live. Decide before the bridge is written, since it sets the
+  device layout.
+
+## Phase 3: household model
+
+A live picture of the household, in a package of its own, driven by events
+rather than polling. This is what the bridge sits on.
+
+- Topology plus per-player state, keyed by RINCON.
+- Updated from events; re-read state when a `SEQ` gap says an event was missed.
+- **Recovery is the whole job here.** A player that reboots gets a new
+  `BootSeq` and forgets its subscriptions; one that moves address stops
+  answering; one that is unplugged goes to `VanishedDevices`. Each needs a
+  different response, and none of them should look like a device disappearing.
+- Rediscover on a timer as a backstop, the way woodhouse-bravia sweeps every
+  minute - multicast is not reliable enough to be the only way a player is
+  found.
+
+Done when: pulling the plug on a speaker and putting it back leaves the model
+correct without a restart.
+
+## Phase 4: the bridge
+
+`woodhouse-sonos` at the repo root, following woodhouse-bravia: a `Manager`
+that keeps a `bridges.Device` per visible player.
+
+- **Identity**: the RINCON, which survives renames and address changes. Name
+  from the topology's `ZoneName`, not the description document - it goes stale
+  after a rename.
+- **Only visible players.** Bonded satellites, the far half of a stereo pair
+  and a BOOST must not become devices.
+- **Services**, from what `wh` provides:
+  - `info` - model, serial, firmware, a link to the player's own web page
+  - `online` - reachable or not, last seen
+  - `generic` "playback" - transport state, what is playing, position
+  - `generic` "volume" - level and mute
+  - `enum` "source" - queue, radio, line-in, TV
+  - `battery` - portables only, from the topology's `MoreInfo`
+- **Known players survive being switched off**, stored the way bravia stores
+  `bravia.known`. A speaker at the wall switch should not take its device with
+  it.
+- Album art: the player serves it at `/getaa`, so it can be exposed as an image
+  attribute. Worth checking how heavy that is before wiring it to every track
+  change.
+
+Done when: the bridge runs against woodhouse-core, and the speakers appear,
+respond and recover from being unplugged.
+
+## Phase 5: ship it
+
+- Bridge tasks in the Taskfile (`build`, `deploy`) - only the tool tasks exist
+  so far.
+- systemd unit, `.env` deploy variables, README for running it.
+- Run it for a few days before calling it done. Subscription renewal only
+  happens every half hour, and nothing has yet run long enough to see one.
+
+## Later, maybe
+
+- **Announcements over the 1443 API.** `audioClip` plays over the top of what
+  is on without stopping it, which is the interesting one for a house. It is a
+  different transport - TLS, a websocket, and a well-known API key - so it is a
+  separate piece of work, not an extension of the SOAP client.
+- **Favourites and playlists** through `ContentDirectory`, so something other
+  than what is already queued can be started.
+- **Renaming a player from woodhouse** through `DeviceProperties`.
+- **Alarms**, which Sonos keeps in its own service and which nothing else
+  exposes.
+
+## Open questions
+
+- How a group is represented in woodhouse (see Phase 2). Everything downstream
+  depends on it.
+- Whether a stereo pair should read as one device with the pair's name, which
+  is what the app shows, or as the visible player it technically is.
+- Whether the bridge should hold subscriptions to every player, or only to
+  coordinators and re-subscribe as grouping changes. Every player is simpler
+  and costs little while the house is quiet.

@@ -121,7 +121,13 @@ type Fault struct {
 }
 
 func (f *Fault) Error() string {
-	return fmt.Sprintf("sonos: %s failed: UPnP error %d (%s)", f.Action, f.Code, f.Description)
+	// A known code explains itself better than the fault string a player
+	// sends, which is usually just "UPnPError" whatever went wrong.
+	description := f.Description
+	if meaning, ok := faultMeaning[f.Code]; ok {
+		description = meaning
+	}
+	return fmt.Sprintf("sonos: %s failed: UPnP error %d (%s)", f.Action, f.Code, description)
 }
 
 // Call invokes a SOAP action and decodes the response body into out, which may
