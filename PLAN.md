@@ -1,8 +1,8 @@
 # Plan
 
 Where this is going, and what is left. Done so far: discovery, zone group
-topology, read-only state, GENA event subscriptions, and control. All of it
-exercised against real speakers.
+topology, read-only state, GENA event subscriptions, control and grouping. All
+of it exercised against real speakers.
 
 The order below is deliberate - each phase is usable on its own, and each one
 answers a question the next depends on.
@@ -44,7 +44,7 @@ only works once the play mode is back.
 player, save its volume and transport state first, restore after. Never touch a
 player that is playing to someone.
 
-## Phase 2: grouping
+## Phase 2: grouping - done
 
 Grouping is control, but it is a different model and worth separating.
 
@@ -54,10 +54,34 @@ Grouping is control, but it is a different model and worth separating.
   leaving.
 - Group membership changes arrive as a `ZoneGroupTopology` event, so the model
   updates itself without a follow-up read.
-- Open question: what a group looks like in woodhouse. A device per room is the
-  obvious mapping, but then "play in the kitchen and the bedroom together" has
-  nowhere to live. Decide before the bridge is written, since it sets the
-  device layout.
+- Open question, still open and deliberately deferred to Phase 4: what a group
+  looks like in woodhouse. A device per room is the obvious mapping, but then
+  "play in the kitchen and the bedroom together" has nowhere to live. Decide
+  before the bridge is written, since it sets the device layout.
+
+Done: `sonos/grouping.go` has `Join`, `JoinGroupOf`, `Leave` and
+`DelegateCoordination`. `JoinGroupOf` is the one to call - it resolves the
+group's coordinator itself, so naming a member still joins the right player.
+`Client.Locate` came out of `Coordinator` to support it, and is the only way to
+get a player's own RINCON, since a `Client` is nothing but an address.
+
+`DelegateGroupCoordinationTo` sent to a non-coordinator answers success and
+changes nothing, so `DelegateCoordination` checks the caller's position with
+`Locate` first and refuses rather than failing silently. Joining or delegating
+to yourself is refused for the same reason.
+
+Two things the live run settled. Membership changes do arrive as
+`ZoneGroupTopology` events, as assumed above - but a leave emits *two* of them,
+an intermediate grouping and then the final one, so a model driven by events
+sees a stale picture for a moment and must not treat the first as settled.
+That belongs in Phase 3. And a coordinator leaving a group hands the role on by
+itself: the response names the player it delegated to, and the rest of the
+group carries on.
+
+**A regroup can cost a queue.** During the live run one player's queue contents
+were replaced and could not be put back - the transport state had been saved,
+the queue listing had not. Save the queue with `Browse` on `Q:0` before
+regrouping anything whose queue matters, not just its position.
 
 ## Phase 3: household model
 

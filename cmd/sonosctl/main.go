@@ -42,6 +42,11 @@ Commands:
   groupvolume [N|+N|-N]           the same for the whole group
   mute [on|off|toggle]            the named room's own mute; no argument prints it
   groupmute [on|off|toggle]       the same for the whole group
+  join <room>                     join the named player to <room>'s group
+  leave                           make the named player a standalone group of one
+  delegate <room>                 hand this group's coordinator role to <room>,
+                                   which must already be in the group, without
+                                   leaving it
 
 Control commands need -room or -host to say which player.
 
@@ -107,6 +112,13 @@ func main() {
 		err = muteCommand(ctx, args, *room, *host, *timeout)
 	case "groupmute":
 		err = groupMuteCommand(ctx, args, *room, *host, *timeout)
+	case "join":
+		err = joinCommand(ctx, args, *room, *host, *timeout)
+	case "leave":
+		refuseArgs(command, args)
+		err = leaveCommand(ctx, *room, *host, *timeout)
+	case "delegate":
+		err = delegateCommand(ctx, args, *room, *host, *timeout)
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n", command)
 		flag.Usage()
@@ -385,10 +397,14 @@ func watch(host string, timeout, watchFor time.Duration) error {
 // call, the member entry that named it, and the group it currently belongs
 // to. The group is what "Kitchen + 1" style output comes from, and it costs
 // nothing extra since finding the player already means reading the topology.
+// The topology itself is kept too - join and delegate need a second lookup by
+// room name, and re-reading it would mean asking the household twice for
+// something that does not change between the two calls.
 type resolvedTarget struct {
-	client *sonos.Client
-	member sonos.Member
-	group  sonos.Group
+	client   *sonos.Client
+	member   sonos.Member
+	group    sonos.Group
+	topology *sonos.Topology
 }
 
 // target resolves the player a control command should act on.
@@ -412,29 +428,42 @@ func target(ctx context.Context, room, host string, timeout time.Duration) (*res
 		return nil, err
 	}
 
-	var matchAddress string
-	if room == "" {
-		if host == "" {
-			return nil, fmt.Errorf("control commands need -room or -host; rooms: %s",
-				strings.Join(roomNames(topology), ", "))
+	if room != "" {
+		member, group, err := memberByRoom(topology, room)
+		if err != nil {
+			return nil, err
 		}
-		matchAddress = sonos.New(host).Address
+		return &resolvedTarget{client: sonos.New(member.Address), member: member, group: group, topology: topology}, nil
 	}
+	if host == "" {
+		return nil, fmt.Errorf("control commands need -room or -host; rooms: %s",
+			strings.Join(roomNames(topology), ", "))
+	}
+	matchAddress := sonos.New(host).Address
 	for _, group := range topology.Groups {
 		for _, member := range group.Members {
-			switch {
-			case room != "" && strings.EqualFold(member.ZoneName, room):
-			case room == "" && member.Address == matchAddress:
-			default:
+			if member.Address != matchAddress {
 				continue
 			}
-			return &resolvedTarget{client: sonos.New(member.Address), member: member, group: group}, nil
+			return &resolvedTarget{client: sonos.New(member.Address), member: member, group: group, topology: topology}, nil
 		}
 	}
-	if room != "" {
-		return nil, fmt.Errorf("no room named %q; have: %s", room, strings.Join(roomNames(topology), ", "))
-	}
 	return nil, fmt.Errorf("%s answered but is not in its own household's topology", host)
+}
+
+// memberByRoom finds a player by ZoneName, case-insensitively, the way a
+// person names a speaker - and the lookup target itself uses, factored out
+// so join and delegate can resolve a second room name against a topology
+// already read rather than asking for it again.
+func memberByRoom(topology *sonos.Topology, room string) (sonos.Member, sonos.Group, error) {
+	for _, group := range topology.Groups {
+		for _, member := range group.Members {
+			if strings.EqualFold(member.ZoneName, room) {
+				return member, group, nil
+			}
+		}
+	}
+	return sonos.Member{}, sonos.Group{}, fmt.Errorf("no room named %q; have: %s", room, strings.Join(roomNames(topology), ", "))
 }
 
 // roomNames lists every visible player's ZoneName, sorted, for an error
@@ -868,6 +897,113 @@ func resolveToggle(value string, current func() (bool, error)) (bool, error) {
 	default:
 		return false, fmt.Errorf("%q is not on, off or toggle", value)
 	}
+}
+
+// joinCommand makes the target player join whatever group the named room is
+// currently in. Resolving the room through JoinGroupOf rather than a bare
+// RINCON is what lets a member's name still land the join on its coordinator.
+func joinCommand(ctx context.Context, args []string, room, host string, timeout time.Duration) error {
+	if len(args) != 1 {
+		return fmt.Errorf(`join needs one room, e.g. "join Kitchen"`)
+	}
+	player, err := target(ctx, room, host, timeout)
+	if err != nil {
+		return err
+	}
+	other, _, err := memberByRoom(player.topology, args[0])
+	if err != nil {
+		return err
+	}
+	if err := player.client.JoinGroupOf(ctx, sonos.New(other.Address)); err != nil {
+		return fmt.Errorf("%s: %w", player.member.ZoneName, err)
+	}
+	fmt.Printf("%s: joined %s\n", player.member.ZoneName, other.ZoneName)
+	return printGroupingFrom(ctx, player.client)
+}
+
+// leaveCommand makes the target player stand alone in a group of its own.
+func leaveCommand(ctx context.Context, room, host string, timeout time.Duration) error {
+	player, err := target(ctx, room, host, timeout)
+	if err != nil {
+		return err
+	}
+	standalone, err := player.client.Leave(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: %w", player.member.ZoneName, err)
+	}
+	topology, err := player.client.Topology(ctx)
+	if err != nil {
+		return err
+	}
+	if standalone.DelegatedCoordinator != "" {
+		fmt.Printf("%s: left, handed coordination to %s\n",
+			player.member.ZoneName, roomFor(topology, standalone.DelegatedCoordinator))
+	} else {
+		fmt.Printf("%s: left\n", player.member.ZoneName)
+	}
+	printGrouping(topology)
+	return nil
+}
+
+// delegateCommand hands the target's role as its group's coordinator to the
+// named room, which must already be in the same group. RejoinGroup is always
+// true here: handing over the role without leaving is what "delegate" means -
+// a caller wanting the target out of the group too should use leave instead.
+func delegateCommand(ctx context.Context, args []string, room, host string, timeout time.Duration) error {
+	if len(args) != 1 {
+		return fmt.Errorf(`delegate needs one room already in the group, e.g. "delegate Lounge"`)
+	}
+	player, err := target(ctx, room, host, timeout)
+	if err != nil {
+		return err
+	}
+	other, _, err := memberByRoom(player.topology, args[0])
+	if err != nil {
+		return err
+	}
+	if err := player.client.DelegateCoordination(ctx, other.ID, true); err != nil {
+		return fmt.Errorf("%s: %w", player.member.ZoneName, err)
+	}
+	fmt.Printf("%s: handed coordination to %s\n", player.member.ZoneName, other.ZoneName)
+	return printGroupingFrom(ctx, player.client)
+}
+
+// printGroupingFrom reads the topology back from client and prints it - the
+// grouping a join, leave or delegate left behind, visible without a separate
+// "topology" call.
+func printGroupingFrom(ctx context.Context, client *sonos.Client) error {
+	topology, err := client.Topology(ctx)
+	if err != nil {
+		return err
+	}
+	printGrouping(topology)
+	return nil
+}
+
+// printGrouping prints one line per group: its name, and the rooms in it.
+func printGrouping(topology *sonos.Topology) {
+	groups := topology.Groups
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Name() < groups[j].Name() })
+	for _, group := range groups {
+		members := group.VisibleMembers()
+		names := make([]string, 0, len(members))
+		for _, member := range members {
+			names = append(names, member.ZoneName)
+		}
+		fmt.Printf("%s: %s\n", group.Name(), strings.Join(names, ", "))
+	}
+}
+
+// roomFor is the room name for a RINCON, falling back to the RINCON itself
+// if the topology just read no longer names it - which would only happen if
+// a player vanished in the moment between the two calls.
+func roomFor(topology *sonos.Topology, id string) string {
+	for _, player := range topology.Players() {
+		if player.ID == id {
+			return player.ZoneName
+		}
+	}
+	return id
 }
 
 // describeEvent picks out what changed. Players send only what moved, so an

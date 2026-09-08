@@ -7,6 +7,28 @@ import (
 	"time"
 )
 
+// Locate reads the topology from c and returns the member and group c itself
+// is in.
+//
+// It is exported because that is the only way a caller gets hold of a
+// player's own RINCON: a Client is nothing but an address, and grouping calls
+// like Join and DelegateCoordination need the stable ID rather than the
+// address that happens to route to it today.
+func (c *Client) Locate(ctx context.Context) (Member, Group, error) {
+	topology, err := c.Topology(ctx)
+	if err != nil {
+		return Member{}, Group{}, err
+	}
+	for _, group := range topology.Groups {
+		for _, member := range group.Members {
+			if member.Address == c.Address {
+				return member, group, nil
+			}
+		}
+	}
+	return Member{}, Group{}, fmt.Errorf("sonos: %s is not in the topology it just read", c.Address)
+}
+
 // Coordinator returns a Client for the player driving this one's group.
 //
 // Everything transport-related - Play, Pause, Seek, SetPlayMode and the rest
@@ -21,26 +43,18 @@ import (
 // timeout survive the call. Otherwise the returned Client inherits c.HTTP for
 // the same reason.
 func (c *Client) Coordinator(ctx context.Context) (*Client, error) {
-	topology, err := c.Topology(ctx)
+	member, group, err := c.Locate(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, group := range topology.Groups {
-		for _, member := range group.Members {
-			if member.Address != c.Address {
-				continue
-			}
-			if member.ID == group.Coordinator {
-				return c, nil
-			}
-			coordinator := group.CoordinatorMember()
-			if coordinator.Address == "" {
-				return nil, fmt.Errorf("sonos: group %q has no reachable coordinator", group.Name())
-			}
-			return &Client{Address: coordinator.Address, HTTP: c.HTTP}, nil
-		}
+	if member.ID == group.Coordinator {
+		return c, nil
 	}
-	return nil, fmt.Errorf("sonos: %s is not in the topology it just read", c.Address)
+	coordinator := group.CoordinatorMember()
+	if coordinator.Address == "" {
+		return nil, fmt.Errorf("sonos: group %q has no reachable coordinator", group.Name())
+	}
+	return &Client{Address: coordinator.Address, HTTP: c.HTTP}, nil
 }
 
 // Play starts or resumes playback at normal speed.
