@@ -1,8 +1,8 @@
 # Plan
 
 Where this is going, and what is left. Done so far: discovery, zone group
-topology, read-only state, GENA event subscriptions, control and grouping. All
-of it exercised against real speakers.
+topology, read-only state, GENA event subscriptions, control, grouping and a
+live household model. All of it exercised against real speakers.
 
 The order below is deliberate - each phase is usable on its own, and each one
 answers a question the next depends on.
@@ -83,7 +83,7 @@ were replaced and could not be put back - the transport state had been saved,
 the queue listing had not. Save the queue with `Browse` on `Q:0` before
 regrouping anything whose queue matters, not just its position.
 
-## Phase 3: household model
+## Phase 3: household model - done
 
 A live picture of the household, in a package of its own, driven by events
 rather than polling. This is what the bridge sits on.
@@ -92,14 +92,40 @@ rather than polling. This is what the bridge sits on.
 - Updated from events; re-read state when a `SEQ` gap says an event was missed.
 - **Recovery is the whole job here.** A player that reboots gets a new
   `BootSeq` and forgets its subscriptions; one that moves address stops
-  answering; one that is unplugged goes to `VanishedDevices`. Each needs a
-  different response, and none of them should look like a device disappearing.
+  answering. Each needs a different response, and none of them should look
+  like a device disappearing.
+- **An unplugged player does not go to `VanishedDevices`.** That was the
+  assumption here and it is wrong: a speaker pulled off the wall for two
+  minutes stayed listed as a present group member the whole time, so nothing
+  in the topology ever said it had gone. `VanishedDevices` is a real signal
+  and still worth handling, but it is not the one that catches a power cut.
+  Reachability has to be asked about separately - probe each player on the
+  sweep - and it has to be kept apart from what the topology says, or a
+  player that is present but dead gets resurrected on every pass.
 - Rediscover on a timer as a backstop, the way woodhouse-bravia sweeps every
   minute - multicast is not reliable enough to be the only way a player is
   found.
 
-Done when: pulling the plug on a speaker and putting it back leaves the model
-correct without a restart.
+Done: package `household`, which imports nothing outside this module and knows
+nothing about woodhouse. `Players`, `Player` and `Groups` hand out copies safe
+to hold while the model moves; `OnChange` pushes what changed, called outside
+the lock so a consumer can read the model back from its own callback.
+
+`Online` turned out to be two facts wearing one name. It is now `Present` (the
+topology lists it) and `Reachable` (it answered the last probe), with `Online`
+the two together. Keeping them apart is what stops a present-but-dead player
+being resurrected on every sweep.
+
+A source change does arrive on the event stream, in `AVTransportURI`, so
+`sonos.Event` grew `TransportURI` and `Source`. Without them the source would
+have sat wrong until the next sweep read it back, which is most of the point of
+being event-driven.
+
+Confirmed by pulling a speaker off the wall for two minutes: offline about 80
+seconds later - one sweep plus the probe, so this is never instant - the record
+kept and still listed throughout, no flapping, then online again on being
+plugged back in, with the `BootSeq` change driving the resubscribe and the
+re-read. No restart.
 
 ## Phase 4: the bridge
 

@@ -337,3 +337,39 @@ func TestNotifyForUnknownSubscription(t *testing.T) {
 		t.Errorf("status = %s, want 412", resp.Status)
 	}
 }
+
+// A source change arrives as AVTransportURI on the event stream, so a switch
+// to a station or a line-in does not have to wait for the next full read.
+func TestEventSource(t *testing.T) {
+	cases := []struct {
+		uri  string
+		want Source
+	}{
+		{"x-rincon-queue:RINCON_000AKITCHEN01400#0", SourceQueue},
+		{"x-sonosapi-stream:s12345?sid=254", SourceRadio},
+		{"x-sonos-htastream:RINCON_000AKITCHEN01400:spdif", SourceTV},
+	}
+	for _, c := range cases {
+		event := &Event{Values: map[string]string{"AVTransportURI": c.uri}}
+		uri, ok := event.TransportURI()
+		if !ok || uri != c.uri {
+			t.Errorf("TransportURI() = %q, %v", uri, ok)
+		}
+		source, ok := event.Source()
+		if !ok || source != c.want {
+			t.Errorf("Source(%q) = %q, %v; want %q", c.uri, source, ok, c.want)
+		}
+	}
+}
+
+// An event that says nothing about the transport URI has not changed it, which
+// is not the same as having switched to nothing.
+func TestEventSourceAbsent(t *testing.T) {
+	event := &Event{Values: map[string]string{"TransportState": "PLAYING"}}
+	if _, ok := event.TransportURI(); ok {
+		t.Error("TransportURI() reported a change the event does not carry")
+	}
+	if _, ok := event.Source(); ok {
+		t.Error("Source() reported a change the event does not carry")
+	}
+}

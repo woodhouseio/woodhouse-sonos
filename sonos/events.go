@@ -91,6 +91,25 @@ func (e *Event) TrackMetadata() (*TrackMetadata, bool) {
 	return metadata, metadata != nil
 }
 
+// TransportURI is what the player has been handed to play, if the event says
+// it changed. This is the URI Media.Source classifies, so a switch from the
+// queue to a station, a line-in or the TV arrives on the event stream rather
+// than waiting for the next full read.
+func (e *Event) TransportURI() (string, bool) {
+	value, ok := e.Values["AVTransportURI"]
+	return value, ok
+}
+
+// Source is where the player's audio has just started coming from, if the
+// event says it changed.
+func (e *Event) Source() (Source, bool) {
+	uri, ok := e.TransportURI()
+	if !ok {
+		return "", false
+	}
+	return Media{URI: uri}.Source(), true
+}
+
 // Topology is the household state a ZoneGroupTopology event carries. It is the
 // same document GetZoneGroupState returns, so a grouping change needs no
 // follow-up read.

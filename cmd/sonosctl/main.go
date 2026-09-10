@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jimjibone/woodhouse-sonos/discovery"
+	"github.com/jimjibone/woodhouse-sonos/household"
 	"github.com/jimjibone/woodhouse-sonos/sonos"
 )
 
@@ -32,6 +33,7 @@ Commands:
   topology               show the household's players and how they are grouped
   state                  what every group is playing, and how loud
   watch                  subscribe to every player and print changes as they happen
+  household              run the household model and print what it sees as it changes
 
   play|pause|stop|next|prev       control the named player's group
   seek <target>                   "1:23", "0:01:23" or "track 4"
@@ -97,6 +99,10 @@ func main() {
 		// Watching has no natural end, so it gets no deadline: it runs
 		// until interrupted, or until -for elapses.
 		err = watch(*host, *timeout, *watchFor)
+	case "household":
+		refuseArgs(command, args)
+		// Same reasoning as watch: no deadline beyond -for or an interrupt.
+		err = householdCommand(*host, *watchFor)
 	case "play", "pause", "stop", "next", "prev":
 		refuseArgs(command, args)
 		err = transportCommand(ctx, command, *room, *host, *timeout)
@@ -391,6 +397,107 @@ func watch(host string, timeout, watchFor time.Duration) error {
 		subscribed, listener.Port())
 	<-ctx.Done()
 	return nil
+}
+
+// householdCommand runs the household model and prints what it sees: each
+// change as it happens, then a snapshot of every player the model currently
+// holds, so which ones exist and whether they are online is obvious without
+// having to read the change log back.
+func householdCommand(host string, watchFor time.Duration) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if watchFor > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, watchFor)
+		defer cancel()
+	}
+
+	opts := household.Options{
+		Logf: func(format string, args ...any) { fmt.Fprintf(os.Stderr, "household: "+format+"\n", args...) },
+	}
+	if host != "" {
+		opts.Seed = []string{host}
+	}
+	h := household.New(opts)
+
+	var mu sync.Mutex
+	h.OnChange(func(change household.Change) {
+		// Changes can arrive for several players close together; a
+		// tabwriter is not safe to share across them.
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Printf("%s %s\n", time.Now().Format("15:04:05"), describeHouseholdChange(change))
+		printHouseholdSnapshot(h)
+	})
+
+	fmt.Fprintln(os.Stderr, "running the household model; interrupt to stop")
+	return h.Run(ctx)
+}
+
+// describeHouseholdChange is one line naming what happened, matched to
+// describeEvent's shape for watch so the two read alike.
+func describeHouseholdChange(change household.Change) string {
+	player := change.Player
+	switch change.Kind {
+	case household.PlayerAdded:
+		return fmt.Sprintf("added %s (%s)", player.Name, player.ID)
+	case household.PlayerRemoved:
+		return fmt.Sprintf("removed %s (%s)", player.Name, player.ID)
+	case household.PlayerOnline:
+		return fmt.Sprintf("online %s", player.Name)
+	case household.PlayerOffline:
+		// Only a player the household reported as vanished carries a reason.
+		// One that simply stopped answering has none, and an empty pair of
+		// brackets reads like the reason went missing rather than never
+		// having existed.
+		if player.Vanished == "" {
+			return fmt.Sprintf("offline %s (stopped answering)", player.Name)
+		}
+		return fmt.Sprintf("offline %s (%s)", player.Name, player.Vanished)
+	case household.PlayerUpdated:
+		return fmt.Sprintf("updated %s", player.Name)
+	case household.GroupingChanged:
+		return "grouping changed"
+	default:
+		return string(change.Kind)
+	}
+}
+
+// printHouseholdSnapshot prints every player the model currently holds, so
+// which ones exist and whether they are online is obvious at a glance -
+// this is what the live unplug test is driven from.
+func printHouseholdSnapshot(h *household.Household) {
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "PLAYER\tADDRESS\tONLINE\tSTATE\tVOLUME\tGROUP")
+	for _, player := range h.Players() {
+		online := "online"
+		switch {
+		case player.Online:
+		case player.Vanished != "":
+			online = "offline: " + player.Vanished
+		default:
+			// Went quiet rather than being reported gone, so there is no
+			// reason to give beyond that it stopped answering.
+			online = "offline"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			player.Name, player.Address, online, player.Transport.State,
+			volumeText(player.Volume, player.Muted), householdGroup(h, player))
+	}
+	w.Flush()
+}
+
+// householdGroup names the group a player is in by its coordinator's room
+// rather than by the group ID, which is a RINCON and a number and says
+// nothing to a person watching the model move.
+func householdGroup(h *household.Household, player household.Player) string {
+	if player.ID == player.Coordinator {
+		return player.Name + " (coordinator)"
+	}
+	if coordinator, ok := h.Player(player.Coordinator); ok {
+		return "following " + coordinator.Name
+	}
+	return "following " + player.Coordinator
 }
 
 // resolvedTarget is the player a control command settled on: the client to
