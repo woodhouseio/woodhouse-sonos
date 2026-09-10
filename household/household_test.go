@@ -392,6 +392,91 @@ func TestVanishedComesBack(t *testing.T) {
 	}
 }
 
+// A sweep applies the topology before it probes, so a player that comes back
+// after being unplugged has its BootSeq change seen here while the model
+// still has it marked unreachable. Resubscribing or re-reading it now would
+// be a guaranteed timeout, and reporting a change would tell a consumer the
+// player is back when it is not - see diffTopology's bootSeqChanged branch.
+func TestBootSeqChangeWhileUnreachablePlansNothing(t *testing.T) {
+	h, sub, reader := newTestHousehold()
+	h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 1))
+	h.applyReachability(map[string]bool{kitchenID: false})
+
+	beforeSubs := sub.count(kitchenAddr, sonos.AVTransport)
+	beforeReads := reader.count(kitchenAddr)
+
+	// The ordering guard: BootSeq changes while the player is still marked
+	// unreachable.
+	changes := h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 2))
+	if len(changes) != 0 {
+		t.Fatalf("changes = %+v, want none - the player is still unreachable", changes)
+	}
+	if got := sub.count(kitchenAddr, sonos.AVTransport); got != beforeSubs {
+		t.Errorf("subscribe attempted for a player known unreachable: before=%d after=%d", beforeSubs, got)
+	}
+	if got := reader.count(kitchenAddr); got != beforeReads {
+		t.Errorf("state read attempted for a player known unreachable: before=%d after=%d", beforeReads, got)
+	}
+	player, _ := h.Player(kitchenID)
+	if player.Online {
+		t.Errorf("player = %+v, want still offline", player)
+	}
+	if player.BootSeq != 2 {
+		t.Errorf("BootSeq = %d, want 2 - the field still updates even though nothing is planned", player.BootSeq)
+	}
+
+	// The probe now finds it answering again - this is what actually brings
+	// the resubscribe and reread, attached to the transition that says the
+	// player is back, not to the earlier topology sweep.
+	changes = h.applyReachability(map[string]bool{kitchenID: true})
+	online := 0
+	for _, c := range changes {
+		if c.Kind == PlayerOnline {
+			online++
+		}
+	}
+	if online != 1 {
+		t.Fatalf("changes = %+v, want exactly one PlayerOnline", changes)
+	}
+	if got := sub.count(kitchenAddr, sonos.AVTransport); got <= beforeSubs {
+		t.Errorf("resubscribe did not happen on return: before=%d after=%d", beforeSubs, got)
+	}
+	if got := reader.count(kitchenAddr); got <= beforeReads {
+		t.Errorf("no state re-read on return: before=%d after=%d", beforeReads, got)
+	}
+}
+
+// A BootSeq change for a player that is online is the ordinary reboot case,
+// and must behave exactly as before the ordering guard above was added.
+func TestBootSeqChangeWhileOnlineStillResubscribesAndRereads(t *testing.T) {
+	h, sub, reader := newTestHousehold()
+	h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 1))
+	oldSub := sub.subscription(kitchenAddr, sonos.AVTransport)
+	beforeSubs := sub.count(kitchenAddr, sonos.AVTransport)
+	beforeReads := reader.count(kitchenAddr)
+
+	changes := h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 2))
+
+	updated := 0
+	for _, c := range changes {
+		if c.Kind == PlayerUpdated {
+			updated++
+		}
+	}
+	if updated != 1 {
+		t.Fatalf("changes = %+v, want exactly one PlayerUpdated", changes)
+	}
+	if oldSub == nil || !oldSub.isClosed() {
+		t.Error("old subscription was not closed after a reboot")
+	}
+	if got := sub.count(kitchenAddr, sonos.AVTransport); got <= beforeSubs {
+		t.Errorf("resubscribe did not happen: before=%d after=%d", beforeSubs, got)
+	}
+	if got := reader.count(kitchenAddr); got <= beforeReads {
+		t.Errorf("no state re-read after reboot: before=%d after=%d", beforeReads, got)
+	}
+}
+
 func TestBootSeqChangeResubscribes(t *testing.T) {
 	h, sub, reader := newTestHousehold()
 	h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 1))
@@ -716,6 +801,84 @@ func TestSeqGapTriggersReread(t *testing.T) {
 	// re-read reported, not trusted as part of the picture.
 	if player.Transport.State != sonos.Paused || player.Volume != 7 {
 		t.Errorf("player = %+v, want the re-read's state, not the gap event's", player)
+	}
+}
+
+// An event only ever carries values, never a diff, so a seq-0 event from a
+// fresh subscription - the case a startup burst hits twice per player, once
+// per service - must not be reported as a change when it carries exactly
+// what the model already holds.
+func TestEventWithUnchangedValuesEmitsNoChange(t *testing.T) {
+	h, _, _ := newTestHousehold()
+	h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 1))
+
+	h.applyEvent(&sonos.Event{Address: kitchenAddr, Service: sonos.AVTransport, Seq: 0,
+		Values: map[string]string{"TransportState": "PLAYING"}})
+
+	changes := h.applyEvent(&sonos.Event{Address: kitchenAddr, Service: sonos.AVTransport, Seq: 1,
+		Values: map[string]string{"TransportState": "PLAYING"}})
+	if len(changes) != 0 {
+		t.Fatalf("changes = %+v, want none - the event carried nothing new", changes)
+	}
+}
+
+// A field that repeats what the model already holds must not block a field
+// alongside it that has actually moved - the event still reports exactly one
+// PlayerUpdated.
+func TestEventChangingOneFieldEmitsExactlyOnePlayerUpdated(t *testing.T) {
+	h, _, _ := newTestHousehold()
+	h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 1))
+
+	h.applyEvent(&sonos.Event{Address: kitchenAddr, Service: sonos.AVTransport, Seq: 0,
+		Values: map[string]string{"TransportState": "PLAYING"}})
+
+	// TransportState repeats what the model already holds; Volume is new.
+	changes := h.applyEvent(&sonos.Event{Address: kitchenAddr, Service: sonos.AVTransport, Seq: 1,
+		Values: map[string]string{"TransportState": "PLAYING", "Volume": "10"}})
+	if len(changes) != 1 || changes[0].Kind != PlayerUpdated {
+		t.Fatalf("changes = %+v, want exactly one PlayerUpdated", changes)
+	}
+	if changes[0].Player.Volume != 10 {
+		t.Errorf("Volume = %d, want 10", changes[0].Player.Volume)
+	}
+}
+
+// A re-read is the other place a value arrives without saying whether it is
+// new, so it needs the same suppression as an event: nothing to report when
+// the read finds the model already holds it, and one PlayerUpdated when it
+// does not.
+func TestRereadEmitsChangeOnlyWhenStateDiffers(t *testing.T) {
+	h, _, reader := newTestHousehold()
+	h.applyTopology(singlePlayerTopology(kitchenID, kitchenAddr, "Kitchen", 1))
+	h.applyEvent(&sonos.Event{Address: kitchenAddr, Service: sonos.AVTransport, Seq: 0,
+		Values: map[string]string{"TransportState": "PLAYING"}})
+
+	reader.mu.Lock()
+	reader.state = &sonos.State{Transport: sonos.Transport{State: sonos.Playing}}
+	reader.mu.Unlock()
+
+	// Seq 5 skips ahead of the last seen seq (0): an event was missed,
+	// triggering a reread. The reread reports exactly what the model already
+	// holds.
+	changes := h.applyEvent(&sonos.Event{Address: kitchenAddr, Service: sonos.AVTransport, Seq: 5,
+		Values: map[string]string{"TransportState": "PLAYING"}})
+	if len(changes) != 0 {
+		t.Fatalf("changes = %+v, want none - the reread found nothing new", changes)
+	}
+
+	reader.mu.Lock()
+	reader.state = &sonos.State{Transport: sonos.Transport{State: sonos.Paused}}
+	reader.mu.Unlock()
+
+	// Another gap, another reread - this time the state has actually moved.
+	changes = h.applyEvent(&sonos.Event{Address: kitchenAddr, Service: sonos.AVTransport, Seq: 10,
+		Values: map[string]string{"TransportState": "PLAYING"}})
+	if len(changes) != 1 || changes[0].Kind != PlayerUpdated {
+		t.Fatalf("changes = %+v, want one PlayerUpdated - the reread found the state had moved", changes)
+	}
+	player, _ := h.Player(kitchenID)
+	if player.Transport.State != sonos.Paused {
+		t.Errorf("Transport.State = %q, want %q from the reread", player.Transport.State, sonos.Paused)
 	}
 }
 

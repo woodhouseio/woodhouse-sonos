@@ -163,8 +163,17 @@ func (h *Household) diffTopology(topology *sonos.Topology) ([]Change, recoveryPl
 			// A reboot gets a new BootSeq and forgets its subscriptions; a
 			// moved address stops answering on the old one. Either way the
 			// old subscriptions are dead and the player's live state is
-			// stale until both are redone.
-			if !loc.member.Invisible {
+			// stale until both are redone - but only when the player is
+			// actually reachable to redo them on. A sweep applies the
+			// topology before it probes, so a returning player's BootSeq
+			// change is seen here while the model still has it marked
+			// unreachable; resubscribing or re-reading it now is a
+			// guaranteed timeout, and reporting a change would tell a
+			// consumer the player has come back when it has not. The probe
+			// later in the same sweep flips Reachable, and the existing
+			// PlayerOnline path in diffReachability does the resubscribe
+			// and re-read then - once, in the right order.
+			if !loc.member.Invisible && record.Online {
 				plan.closeSubs = append(plan.closeSubs, record.avSub, record.rcSub)
 				record.avSub, record.rcSub = nil, nil
 				plan.resubscribe = append(plan.resubscribe, id)
@@ -328,6 +337,30 @@ func sameBattery(a, b *sonos.Battery) bool {
 	return *a == *b
 }
 
+// sameTrack compares two track readings for the purposes of deciding whether
+// an event or a re-read actually changed the model - title, artist and the
+// rest of what TrackMetadata carries, not pointer identity. Both Player.Track
+// and Position.Metadata are read straight from a fresh sonos parse each time,
+// so a value that has not moved still arrives behind a new pointer.
+func sameTrack(a, b *sonos.TrackMetadata) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+// sameMedia compares two Media readings the same way sameTrack does, field by
+// field rather than by the Metadata pointer.
+func sameMedia(a, b sonos.Media) bool {
+	return a.Tracks == b.Tracks && a.URI == b.URI && a.PlayMedium == b.PlayMedium && sameTrack(a.Metadata, b.Metadata)
+}
+
+// samePosition compares two Position readings the same way.
+func samePosition(a, b sonos.Position) bool {
+	return a.Track == b.Track && a.Duration == b.Duration && a.Elapsed == b.Elapsed &&
+		a.Timed == b.Timed && a.URI == b.URI && sameTrack(a.Metadata, b.Metadata)
+}
+
 // applyEvent updates the model from one event and reports what changed.
 //
 // AVTransport and RenderingControl events are applied immediately.
@@ -369,30 +402,46 @@ func (h *Household) diffEvent(event *sonos.Event) ([]Change, recoveryPlan) {
 		return nil, recoveryPlan{reread: []string{id}}
 	}
 
+	// A subscription's seq-0 event, and the recovery re-read that usually
+	// runs just before it, both carry the player's whole current state
+	// rather than a genuine change - so only a value that actually differs
+	// from what the model already holds counts. Without this, resubscribing
+	// two fresh services to a player that has not moved reports two
+	// PlayerUpdated for nothing.
 	changed := false
 	if state, ok := event.TransportState(); ok {
+		if record.Transport.State != state {
+			changed = true
+		}
 		record.Transport.State = state
-		changed = true
 	}
 	if track, ok := event.TrackMetadata(); ok {
+		if !sameTrack(record.Track, track) {
+			changed = true
+		}
 		record.Track = track
-		changed = true
 	}
 	// The source is the one part of Media an event does carry, and it is the
 	// part that matters: a switch to a station, a line-in or the TV would
 	// otherwise sit wrong until the next sweep read it back. The rest of
 	// Media still only moves on a full read.
 	if uri, ok := event.TransportURI(); ok {
+		if record.Media.URI != uri {
+			changed = true
+		}
 		record.Media.URI = uri
-		changed = true
 	}
 	if volume, ok := event.Volume(); ok {
+		if record.Volume != volume {
+			changed = true
+		}
 		record.Volume = volume
-		changed = true
 	}
 	if muted, ok := event.Muted(); ok {
+		if record.Muted != muted {
+			changed = true
+		}
 		record.Muted = muted
-		changed = true
 	}
 	if !changed {
 		return nil, recoveryPlan{}
@@ -549,7 +598,22 @@ func (h *Household) executePlan(plan recoveryPlan) []Change {
 		h.mu.Lock()
 		record, ok := h.players[id]
 		var snapshot Player
+		var changed bool
 		if ok {
+			// ReadAt is bookkeeping, not part of the player's state, so it
+			// plays no part in this comparison - counting it would mean a
+			// re-read that found nothing new still reported a change every
+			// time. Same reasoning as diffEvent: a re-read that lands right
+			// after a fresh subscription's seq-0 event, or after the
+			// recovery plan that scheduled it already re-read this same
+			// state, must not report a change for carrying a value the
+			// model already held.
+			changed = record.Transport != state.Transport ||
+				!sameMedia(record.Media, state.Media) ||
+				!sameTrack(record.Track, state.Position.Metadata) ||
+				record.Volume != state.Volume ||
+				record.Muted != state.Muted ||
+				!samePosition(record.Position, state.Position)
 			record.Transport = state.Transport
 			record.Media = state.Media
 			record.Track = state.Position.Metadata
@@ -560,7 +624,7 @@ func (h *Household) executePlan(plan recoveryPlan) []Change {
 			snapshot = record.clone()
 		}
 		h.mu.Unlock()
-		if ok {
+		if ok && changed {
 			changes = append(changes, Change{Kind: PlayerUpdated, Player: snapshot})
 		}
 	}
