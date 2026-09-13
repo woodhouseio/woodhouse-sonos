@@ -120,6 +120,7 @@ func (h *Household) diffTopology(topology *sonos.Topology) ([]Change, recoveryPl
 		}
 		record.Name = loc.member.ZoneName
 		record.Address = loc.member.Address
+		record.Location = loc.member.Location
 		record.SoftwareVersion = loc.member.SoftwareVersion
 		record.BootSeq = loc.member.BootSeq
 		record.Invisible = loc.member.Invisible

@@ -38,6 +38,7 @@ type Player struct {
 	Name string // ZoneName from the topology, which is the authority - the
 	// description document goes stale after a rename.
 	Address         string
+	Location        string // description document URL, e.g. for a one-off discovery.Describe.
 	SoftwareVersion string
 	BootSeq         int
 	// Invisible marks the other half of a stereo pair, a bonded satellite or
