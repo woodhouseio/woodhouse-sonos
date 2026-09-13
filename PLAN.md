@@ -209,7 +209,15 @@ each service carries, and how grouping reads.
   separate piece of work, not an extension of the SOAP client.
 - **Favourites and playlists** through `ContentDirectory`, so something other
   than what is already queued can be started.
-- **Renaming a player from woodhouse** through `DeviceProperties`.
+- **Renaming a player from woodhouse** through `DeviceProperties` - done.
+  `SetZoneAttributes` takes the name, the icon and a configuration string
+  together, and nothing documents whether writing the icon as empty - which is
+  what SoCo has always done - clears the one chosen in the app. So `Rename`
+  reads the current attributes first and writes only the name over them. The
+  topology event that follows is what confirms it; the device sets the name
+  at once so the UI need not wait. Confirmed live on a single player. What
+  renaming the visible half of a stereo pair does to the pair is unknown -
+  there is no pair in the house to try it on.
 - **Alarms**, which Sonos keeps in its own service and which nothing else
   exposes.
 - **A read-only enum that the schema agrees is read-only.** `attributes.Enum`

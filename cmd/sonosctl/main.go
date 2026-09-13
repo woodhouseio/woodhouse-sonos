@@ -49,6 +49,7 @@ Commands:
   delegate <room>                 hand this group's coordinator role to <room>,
                                    which must already be in the group, without
                                    leaving it
+  rename <name>                   rename the named player
 
 Control commands need -room or -host to say which player.
 
@@ -125,6 +126,8 @@ func main() {
 		err = leaveCommand(ctx, *room, *host, *timeout)
 	case "delegate":
 		err = delegateCommand(ctx, args, *room, *host, *timeout)
+	case "rename":
+		err = renameCommand(ctx, args, *room, *host, *timeout)
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n", command)
 		flag.Usage()
@@ -1073,6 +1076,24 @@ func delegateCommand(ctx context.Context, args []string, room, host string, time
 	}
 	fmt.Printf("%s: handed coordination to %s\n", player.member.ZoneName, other.ZoneName)
 	return printGroupingFrom(ctx, player.client)
+}
+
+// renameCommand changes the target player's room name and prints what it was
+// renamed from and to.
+func renameCommand(ctx context.Context, args []string, room, host string, timeout time.Duration) error {
+	if len(args) != 1 {
+		return fmt.Errorf(`rename needs one name, e.g. "rename Snug"`)
+	}
+	player, err := target(ctx, room, host, timeout)
+	if err != nil {
+		return err
+	}
+	oldName := player.member.ZoneName
+	if err := player.client.Rename(ctx, args[0]); err != nil {
+		return fmt.Errorf("%s: %w", oldName, err)
+	}
+	fmt.Printf("%s: renamed to %s\n", oldName, args[0])
+	return nil
 }
 
 // printGroupingFrom reads the topology back from client and prints it - the

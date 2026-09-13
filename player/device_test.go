@@ -3,6 +3,10 @@ package player
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -380,6 +384,77 @@ func TestPlaybackState(t *testing.T) {
 		if got := playbackState(tc.in); got != tc.want {
 			t.Errorf("playbackState(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+// faultingServer answers every request with a UPnP fault of the given code,
+// so a rename's fault path can be exercised - stubSOAP in action_test.go only
+// ever answers success.
+func faultingServer(t *testing.T, code int) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">`+
+			`<s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>`+
+			`<detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>%d</errorCode></UPnPError>`+
+			`</detail></s:Fault></s:Body></s:Envelope>`, code)
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://")
+}
+
+// Renaming is per-player, unlike transport: it must go to the player's own
+// address even while grouped, never to the coordinator.
+func TestRenameRoutesToOwnPlayer(t *testing.T) {
+	own, coordinator := newStubSOAP(t), newStubSOAP(t)
+	d := newRoutingTestDevice(t, own, coordinator)
+
+	if err := d.rename("Snug"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if !own.called("SetZoneAttributes") {
+		t.Errorf("own calls = %v, want SetZoneAttributes", own.calls())
+	}
+	if len(coordinator.calls()) != 0 {
+		t.Errorf("coordinator calls = %v, want none - rename is per-player", coordinator.calls())
+	}
+	if got := d.dev.Info.Name.Get(); got != "Snug" {
+		t.Errorf("name = %q, want %q", got, "Snug")
+	}
+}
+
+// An action on an offline player must fail with a plain message, not time out
+// against an address nothing is answering on - the same rule actionHandler
+// applies to every other service, but EnableRename bypasses that wrapper.
+func TestRenameRefusesWhenOffline(t *testing.T) {
+	d := newTestDevice(t, exampleKnownDevice) // starts offline
+	err := d.rename("Snug")
+	if err == nil {
+		t.Fatal("want an error for a rename while offline")
+	}
+	if !strings.Contains(err.Error(), "offline") {
+		t.Errorf("error = %v, want it to say the player is offline", err)
+	}
+	if got := d.dev.Info.Name.Get(); got == "Snug" {
+		t.Errorf("name = %q, must not change when the rename was refused", got)
+	}
+}
+
+// A fault from the player must come back as an error, and must not be
+// mistaken for success by updating the published name anyway.
+func TestRenameReportsFaultAsUserReadableError(t *testing.T) {
+	d := NewDevice(exampleKnownDevice, noCoordinator, noRoom, nil)
+	d.log = testLog()
+	d.address = faultingServer(t, 501)
+	d.dev.Online.Online.Set(true)
+
+	err := d.rename("Snug")
+	if err == nil {
+		t.Fatal("want an error when the player faults")
+	}
+	if got := d.dev.Info.Name.Get(); got == "Snug" {
+		t.Errorf("name = %q, must not change when the rename failed", got)
 	}
 }
 

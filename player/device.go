@@ -172,8 +172,7 @@ func (d *Device) describe(k Known) {
 	if k.Address != "" {
 		d.dev.Info.WebUrl.Set("http://" + k.Address + "/")
 	}
-	// Renaming a player from woodhouse is listed under PLAN.md's "later,
-	// maybe" - no EnableRename call here, deliberately.
+	d.dev.Info.EnableRename(d.rename)
 }
 
 func (d *Device) addPlayback() {
@@ -327,6 +326,31 @@ func (d *Device) ownClient() *sonos.Client {
 	address := d.address
 	d.mu.Unlock()
 	return sonos.New(address)
+}
+
+// rename asks the player itself to change its room name. It is what
+// services.Info.EnableRename calls when a user renames the device from
+// woodhouse; EnableRename has already trimmed the name and refused an empty
+// one before this is reached, but sonos.Client.Rename still checks for
+// itself, since it is a library entry point a caller can reach without going
+// through the SDK at all.
+//
+// The topology stays the authority on the name: the ZoneGroupTopology event
+// that follows a rename carries the new ZoneName, and Apply will set the same
+// value again, harmlessly, or correct it if the player disagreed. Setting it
+// here too just means the UI does not have to wait for that event to arrive.
+func (d *Device) rename(name string) error {
+	if !d.dev.Online.Online.Get() {
+		return fmt.Errorf("%s is offline", d.dev.Info.Name.Get())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
+	defer cancel()
+	if err := d.ownClient().Rename(ctx, name); err != nil {
+		d.log.Warnf("rename failed: %s", err)
+		return describeActionError(err)
+	}
+	d.dev.Info.Name.Set(name)
+	return nil
 }
 
 func (d *Device) addSource() {

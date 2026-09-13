@@ -90,7 +90,7 @@ see the event notes below.
 
 | Service | What it carries |
 | --- | --- |
-| `info` | room name, model, serial, firmware, a link to the player's own page |
+| `info` | room name (renameable), model, serial, firmware, a link to the player's own page |
 | `online` | reachable or not, last seen |
 | `playback` | transport state, what is playing, position, skip, album art |
 | `volume` | this room's level and mute; the group's too, on a coordinator |
@@ -119,6 +119,20 @@ membership and favourites hang off it.
 
 The name comes from the topology's `ZoneName`, never from the description
 document, which can still be reporting the old name hours after a rename.
+
+### Renaming
+
+The name is writable, and unlike a BRAVIA the player itself can be told:
+`DeviceProperties.SetZoneAttributes` renames the room for the Sonos app and
+everything else on the network, not just for woodhouse. It takes the icon and
+a configuration string alongside the name, and nothing says whether writing
+those as empty clears the icon chosen in the app, so the current values are
+read back first and only the name is replaced.
+
+The topology event that follows is what confirms the rename; the device sets
+the name straight away so the UI does not wait on it, and the next topology
+reading corrects it if the player disagreed. `sonosctl -room Kitchen rename
+Snug` does the same by hand.
 
 ### Grouping
 
