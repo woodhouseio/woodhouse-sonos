@@ -1,8 +1,9 @@
 # Plan
 
 Where this is going, and what is left. Done so far: discovery, zone group
-topology, read-only state, GENA event subscriptions, control, grouping and a
-live household model. All of it exercised against real speakers.
+topology, read-only state, GENA event subscriptions, control, grouping, a
+live household model, and the bridge itself, deployed and running. All of it
+exercised against real speakers.
 
 The order below is deliberate - each phase is usable on its own, and each one
 answers a question the next depends on.
@@ -127,7 +128,7 @@ kept and still listed throughout, no flapping, then online again on being
 plugged back in, with the `BootSeq` change driving the resubscribe and the
 re-read. No restart.
 
-## Phase 4: the bridge
+## Phase 4: the bridge - done
 
 `woodhouse-sonos` at the repo root, following woodhouse-bravia: a `Manager`
 that keeps a `bridges.Device` per visible player.
@@ -154,10 +155,10 @@ that keeps a `bridges.Device` per visible player.
 Done when: the bridge runs against woodhouse-core, and the speakers appear,
 respond and recover from being unplugged.
 
-Built, but not yet marked done: that acceptance is a live run against core and
-a speaker pulled off the wall, and neither has happened. Package `player` has
-the `Manager` and the per-player `Device`, with `main.go` wiring them to a
-bridge the way woodhouse-bravia does. `household.Player` grew a `Location`, so
+Done: run against core for over a day, with a speaker pulled off the wall and
+plugged back in - its device stayed, went offline, and came back. Package
+`player` has the `Manager` and the per-player `Device`, with `main.go` wiring
+them to a bridge the way woodhouse-bravia does. `household.Player` grew a `Location`, so
 the model, serial and firmware can be read once from the description document
 and cached in `sonos.known` beside everything else a restored player needs.
 
@@ -181,7 +182,7 @@ Noted while stress-testing and not fixed here: `bridges.Device.Init` writes
 `sendState` unsynchronised against the read in `Device.run`, which `-race`
 catches on a plain `AddDevice`. That is the `wh` module's, not this one's.
 
-## Phase 5: ship it
+## Phase 5: ship it - done
 
 - Bridge tasks in the Taskfile (`build`, `deploy`) - only the tool tasks exist
   so far.
@@ -189,7 +190,7 @@ catches on a plain `AddDevice`. That is the `wh` module's, not this one's.
 - Run it for a few days before calling it done. Subscription renewal only
   happens every half hour, and nothing has yet run long enough to see one.
 
-Done, apart from the days: `task build`, `task run` and `task deploy` alongside
+Done: `task build`, `task run` and `task deploy` alongside
 the tool tasks, and `misc/systemd/woodhouse-sonos.service` as a user unit with
 the placeholder paths `init-deploy` already defaults to. That unit carries a
 `Restart=on-failure` the other woodhouse units do not, because a player holds

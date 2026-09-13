@@ -27,9 +27,9 @@ task test
 
 Finding players, reading the household's grouping and playback state,
 subscribing to changes so they arrive on their own, driving transport, volume
-and grouping, and publishing all of it to woodhouse. What is left is time: the
-bridge has not yet run long enough to watch a subscription renewal, which only
-comes round every half hour.
+and grouping, and publishing all of it to woodhouse. The bridge is deployed and
+has run for days, through subscription renewals and a speaker being unplugged
+and put back.
 
 ```
 $ sonosctl discover
