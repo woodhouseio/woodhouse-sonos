@@ -1,0 +1,29 @@
+# A user unit: install to ~/.config/systemd/user/ and start it with
+#   systemctl --user enable --now woodhouse-sonos.service
+# `task deploy` restarts it by this name, so renaming the file means editing
+# the Taskfile too.
+#
+# The paths below are placeholders. They match what `task init-deploy`
+# defaults to - DEPLOY_DIR of ~/woodhouse/, with the binary rsynced into a
+# build-<os>-<arch> directory beneath it - so adjust them together.
+
+[Unit]
+Description=woodhouse-sonos
+After=network-online.target
+
+[Service]
+# The store path below is relative, so it is created here rather than in
+# whatever directory systemd happens to start in.
+WorkingDirectory=/home/user/woodhouse/build-linux-amd64
+ExecStart=/home/user/woodhouse/build-linux-amd64/woodhouse-sonos \
+    --addr localhost:4000 \
+    --store sonos.db \
+    -v
+# Unlike the other woodhouse units, this one restarts itself. Speakers hold a
+# GENA subscription pointing at this process for an hour after it dies, and go
+# on POSTing events at a port nobody is listening on for the rest of it.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

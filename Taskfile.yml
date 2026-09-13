@@ -13,6 +13,27 @@ dotenv:
   - '.env'
 
 tasks:
+  build:
+    desc: Build the bridge
+    cmds:
+      - task: build-component
+        vars: { GOOS: "{{.GOOS}}", GOARCH: "{{.GOARCH}}", COMPONENT: "{{.BRIDGE_NAME}}", PKG: "." }
+
+  run:
+    desc: 'Build and run the bridge, e.g. task run -- --store sonos.db --addr localhost:4000'
+    deps:
+      - build
+    cmds:
+      # From the build directory, so a relative --store path lands beside the
+      # binary - which is where the systemd unit expects it too.
+      - cd ./{{.BUILD_DIR}} && ./{{.BRIDGE_NAME}} {{.CLI_ARGS}}
+
+  deploy:
+    desc: Build the bridge for the deploy target, copy it over and restart its service
+    cmds:
+      - task: build-and-deploy-component
+        vars: { GOOS: "{{.DEPLOY_GOOS}}", GOARCH: "{{.DEPLOY_GOARCH}}", COMPONENT: "{{.BRIDGE_NAME}}", PKG: "." }
+
   build-tool:
     desc: Build the sonosctl command-line tool
     cmds:

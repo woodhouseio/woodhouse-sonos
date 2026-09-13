@@ -9,23 +9,27 @@ arrives as it changes. No account, no OAuth, no traffic leaving the house. It
 is undocumented and unsupported, which is the price of local, and it is the
 same interface Home Assistant and SoCo have run on for years.
 
-Two binaries will share one library:
+Two binaries share one library:
 
-- **`woodhouse-sonos`** - the bridge. Not written yet.
+- **`woodhouse-sonos`** - the bridge. Finds the household and publishes every
+  visible player as a woodhouse device.
 - **`sonosctl`** - a command-line tool for probing players directly. This is
   where the protocol gets worked out, and it stays the quickest way to see what
   a player actually does.
 
 ```sh
+task build        # the bridge
 task tool -- discover
 task test
 ```
 
 ## Where it has got to
 
-Finding players, reading the household's grouping and playback state, and
-subscribing to changes so they arrive on their own. Everything that changes
-anything - transport, volume, grouping - is still to come.
+Finding players, reading the household's grouping and playback state,
+subscribing to changes so they arrive on their own, driving transport, volume
+and grouping, and publishing all of it to woodhouse. What is left is time: the
+bridge has not yet run long enough to watch a subscription renewal, which only
+comes round every half hour.
 
 ```
 $ sonosctl discover
@@ -61,6 +65,104 @@ multicast entirely. That path matters: multicast does not cross VLANs, wifi
 isolation or most container networks, so a bridge that can only find players by
 searching is a bridge that stops working the moment the network gets
 interesting.
+
+## The bridge
+
+```sh
+woodhouse-sonos --store ./sonos.db --addr core.example:4000
+```
+
+`--store` and `--addr` are required. `--id` names the bridge to woodhouse
+(default `sonos`), `-v` turns on debug logging, and `--seed` names a player
+address to start from, repeatable, for a network where multicast does not
+carry.
+
+Nothing else needs configuring: one reachable player enumerates the whole
+household, and everything after that arrives as events rather than being
+polled for.
+
+**The bridge host has to be reachable from the speakers**, not just the other
+way round. A player is handed a callback URL and POSTs to it when something
+changes, so a bridge NATed away from its own speakers gets no events at all -
+see the event notes below.
+
+### What a player looks like in woodhouse
+
+| Service | What it carries |
+| --- | --- |
+| `info` | room name, model, serial, firmware, a link to the player's own page |
+| `online` | reachable or not, last seen |
+| `playback` | transport state, what is playing, position, skip, album art |
+| `volume` | this room's level and mute; the group's too, on a coordinator |
+| `source` | queue, radio, line-in, TV, or following another player |
+| `group` | which room this one is playing with, or standalone |
+| `battery` | portables only: level, and whether it is charging |
+
+**Only visible players become devices.** A bonded satellite, the silent half
+of a stereo pair and a BOOST all answer discovery like any other player, and
+none of them is a room anyone can address. The topology is what tells them
+apart.
+
+`source` is read-only in practice but not in the schema: selecting a source
+needs services this bridge does not speak, so every write is refused with a
+message saying so. The web UI will still draw it as a picker - see PLAN.md.
+
+Album art is pulled only when something asks for it, rather than pushed on
+every track change, which is what makes exposing it at all affordable.
+
+### Identity
+
+A device is keyed by the player's RINCON - `sonos` plus its digits, so
+`sonos000abbccddee01400`. It survives a rename in the app and an address
+change from DHCP, which is what woodhouse needs of a device ID: zone
+membership and favourites hang off it.
+
+The name comes from the topology's `ZoneName`, never from the description
+document, which can still be reporting the old name hours after a rename.
+
+### Grouping
+
+Grouping is an attribute on each player, not a device of its own. woodhouse
+has no way to remove a device once added, so a device per live group would
+leave a dead one behind after every regroup.
+
+Each player's `group` offers `standalone` and the other rooms in the
+household. Picking a room joins that room's group - naming a member works as
+well as naming its coordinator, since the join resolves the coordinator
+itself. Picking `standalone` leaves. Everyone in a group reads the same value,
+the coordinator's room, including the coordinator.
+
+Group volume and group mute appear on the coordinator alone, because
+`GroupRenderingControl` answers for the whole group and only the coordinator
+can act on it. `volume` and `muted` stay per-room throughout.
+
+Everything transport-related goes to the coordinator, resolved from the
+household model rather than by asking the network each time. A member accepts
+a play or a skip and does nothing useful with it.
+
+### Players it has already met
+
+Every player met is recorded under `sonos.known` and republished at the next
+start, offline, before anything is discovered. A speaker switched off at the
+wall never appears in a fresh topology read, so waiting for discovery would
+drop its device exactly when someone wants it back - and the device would take
+its history with it.
+
+A player that stops answering is marked offline and kept, never removed. One
+that reboots gets a new boot sequence, which is the cue to resubscribe and
+re-read rather than to treat it as a new speaker.
+
+### Deploying
+
+```sh
+task init-deploy   # writes the DEPLOY_* variables into .env
+task deploy        # build for the target, copy it over, restart the service
+```
+
+`misc/systemd/woodhouse-sonos.service` is a user unit for the far end, with
+placeholder paths matching what `init-deploy` defaults to. Install it to
+`~/.config/systemd/user/` and enable it before the first `task deploy`, which
+restarts it by name.
 
 ## Discovery notes
 

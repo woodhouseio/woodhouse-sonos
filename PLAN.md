@@ -154,6 +154,33 @@ that keeps a `bridges.Device` per visible player.
 Done when: the bridge runs against woodhouse-core, and the speakers appear,
 respond and recover from being unplugged.
 
+Built, but not yet marked done: that acceptance is a live run against core and
+a speaker pulled off the wall, and neither has happened. Package `player` has
+the `Manager` and the per-player `Device`, with `main.go` wiring them to a
+bridge the way woodhouse-bravia does. `household.Player` grew a `Location`, so
+the model, serial and firmware can be read once from the description document
+and cached in `sonos.known` beside everything else a restored player needs.
+
+The open question from Phase 2 is settled: grouping is an enum on each player,
+offering `standalone` and every other room. A device can never be removed from
+woodhouse, so a device per live group would leave one behind after every
+regroup. Everyone in a group reads the same value - the coordinator's room,
+the coordinator included, which is the one case worth stating because reading
+`standalone` there would be a lie.
+
+Four things the review caught, all of them the kind that only bite later. A
+coordinator read as `standalone` while genuinely grouped. An abandoned
+`bridges.Device` leaked its goroutine, since the SDK starts one per device and
+only `Close` stops it. A player that leaves the topology outright gets
+`PlayerRemoved` and no `PlayerOffline` - household only emits that for one
+that *vanished* - so its device would have claimed to be online forever, on a
+device nothing can delete. And metadata was only written when non-empty, so a
+move to line-in kept serving the last track's artist and album art.
+
+Noted while stress-testing and not fixed here: `bridges.Device.Init` writes
+`sendState` unsynchronised against the read in `Device.run`, which `-race`
+catches on a plain `AddDevice`. That is the `wh` module's, not this one's.
+
 ## Phase 5: ship it
 
 - Bridge tasks in the Taskfile (`build`, `deploy`) - only the tool tasks exist
@@ -161,6 +188,17 @@ respond and recover from being unplugged.
 - systemd unit, `.env` deploy variables, README for running it.
 - Run it for a few days before calling it done. Subscription renewal only
   happens every half hour, and nothing has yet run long enough to see one.
+
+Done, apart from the days: `task build`, `task run` and `task deploy` alongside
+the tool tasks, and `misc/systemd/woodhouse-sonos.service` as a user unit with
+the placeholder paths `init-deploy` already defaults to. That unit carries a
+`Restart=on-failure` the other woodhouse units do not, because a player holds
+its GENA subscription for a full hour after the process behind it dies and
+spends that hour POSTing at nothing.
+
+The `.env` variables needed no work - `init-deploy` already wrote the same
+`DEPLOY_*` set woodhouse-bravia uses. The README now covers running it, what
+each service carries, and how grouping reads.
 
 ## Later, maybe
 
@@ -173,6 +211,16 @@ respond and recover from being unplugged.
 - **Renaming a player from woodhouse** through `DeviceProperties`.
 - **Alarms**, which Sonos keeps in its own service and which nothing else
   exposes.
+- **A read-only enum that the schema agrees is read-only.** `attributes.Enum`
+  in the `wh` SDK has no `SetPerms`, unlike `attributes.Text` - which is what
+  `services.Info.EnableRename` uses for exactly this. So the `source` service
+  is read-only only because its action handler refuses every write: the
+  schema woodhouse publishes still claims read-write, and the web UI will
+  offer a picker that always errors. The fix belongs in the `wh` module, as a
+  `SetPerms` on `attributes.Enum` to match `attributes.Text`. The alternative
+  - a `generic` service carrying a read-only enum attribute of its own -
+  works without touching `wh`, but gives up the `ENUM` service type and
+  whatever the web UI renders differently for it.
 
 ## Open questions
 
