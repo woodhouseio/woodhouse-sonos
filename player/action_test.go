@@ -1,6 +1,7 @@
 package player
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,12 +16,14 @@ import (
 )
 
 // stubSOAP answers every action with a bare success envelope and records the
-// SOAPACTION of each call it receives, so a test can tell which server -
-// standing in for a player's own address, or its coordinator's - an action
-// actually landed on.
+// SOAPACTION and body of each call it receives, so a test can tell which
+// server - standing in for a player's own address, or its coordinator's - an
+// action actually landed on, and check an argument on the wire when the
+// action name alone is not enough (see bodyContaining).
 type stubSOAP struct {
 	mu      sync.Mutex
 	actions []string
+	bodies  []string
 	srv     *httptest.Server
 }
 
@@ -30,8 +33,11 @@ func newStubSOAP(t *testing.T) *stubSOAP {
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		header := r.Header.Get("SOAPACTION")
 		_, action, _ := strings.Cut(strings.Trim(header, `"`), "#")
+		var body bytes.Buffer
+		body.ReadFrom(r.Body)
 		s.mu.Lock()
 		s.actions = append(s.actions, action)
+		s.bodies = append(s.bodies, body.String())
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "text/xml")
 		fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">`+
@@ -59,12 +65,32 @@ func (s *stubSOAP) called(action string) bool {
 	return false
 }
 
+// bodyContaining reports whether some call to action carried substr in its
+// request body - used to check an argument value, e.g. the coordinator's
+// RINCON inside a x-rincon-queue: URI, when the action name alone does not
+// say enough.
+func (s *stubSOAP) bodyContaining(action, substr string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, a := range s.actions {
+		if a == action && strings.Contains(s.bodies[i], substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// testCoordinatorRINCON is the coordinator RINCON handed back alongside the
+// coordinator client in tests - a fictional address, never dialed, since
+// PlayItem's queue path only needs it to build an x-rincon-queue: URI.
+const testCoordinatorRINCON = "RINCON_000ACOORD001400"
+
 // newRoutingTestDevice wires a device with distinguishable own/coordinator
 // servers, so a test can tell which one an action reached.
 func newRoutingTestDevice(t *testing.T, own, coordinator *stubSOAP) *Device {
 	t.Helper()
-	d := NewDevice(exampleKnownDevice, func(string) (*sonos.Client, error) {
-		return sonos.New(coordinator.address()), nil
+	d := NewDevice(exampleKnownDevice, func(string) (*sonos.Client, string, error) {
+		return sonos.New(coordinator.address()), testCoordinatorRINCON, nil
 	}, noRoom, nil)
 	d.log = testLog()
 	d.address = own.address()
@@ -287,5 +313,82 @@ func TestDescribeActionError(t *testing.T) {
 	}
 	if describeActionError(nil) != nil {
 		t.Error("nil must stay nil")
+	}
+}
+
+// A favourite that plays directly (a radio station) goes to the coordinator,
+// never the player itself - the same rule every other transport action
+// follows.
+func TestActionRoutesFavouritePlayToCoordinator(t *testing.T) {
+	own, coordinator := newStubSOAP(t), newStubSOAP(t)
+	d := newRoutingTestDevice(t, own, coordinator)
+	d.applyLibrary([]sonos.Item{
+		{ID: "FV:2/0", Title: "Kitchen Radio", Class: "object.item.audioItem.audioBroadcast", URI: "x-sonosapi-stream:s1"},
+	}, nil)
+
+	req := &clientsapi.ActionRequest{ServiceId: "favourites", Values: []*clientsapi.Value{
+		{Id: "play", Enum: &clientsapi.EnumValue{Value: "Kitchen Radio"}},
+	}}
+	if err := d.dev.HandleAction(req, nil); err != nil {
+		t.Fatalf("HandleAction(favourites play): %v", err)
+	}
+	if !coordinator.called("SetAVTransportURI") || !coordinator.called("Play") {
+		t.Errorf("coordinator calls = %v, want SetAVTransportURI and Play", coordinator.calls())
+	}
+	if len(own.calls()) != 0 {
+		t.Errorf("own calls = %v, want none - favourites play goes to the coordinator", own.calls())
+	}
+}
+
+// A playlist plays through the queue, and the queue URI SetAVTransportURI is
+// pointed at must carry the coordinator's own RINCON - coordinatorFor hands
+// it over for exactly this, rather than PlayItem having to ask for it again.
+func TestActionRoutesPlaylistPlayToCoordinatorQueueURI(t *testing.T) {
+	own, coordinator := newStubSOAP(t), newStubSOAP(t)
+	d := newRoutingTestDevice(t, own, coordinator)
+	d.applyLibrary(nil, []sonos.Item{
+		{ID: "SQ:1", Title: "Dinner Party", Class: "object.container.playlistContainer", URI: "file:///jffs/settings/savedqueues.rsq#1"},
+	})
+
+	req := &clientsapi.ActionRequest{ServiceId: "playlists", Values: []*clientsapi.Value{
+		{Id: "play", Enum: &clientsapi.EnumValue{Value: "Dinner Party"}},
+	}}
+	if err := d.dev.HandleAction(req, nil); err != nil {
+		t.Fatalf("HandleAction(playlists play): %v", err)
+	}
+	if !coordinator.called("RemoveAllTracksFromQueue") || !coordinator.called("AddURIToQueue") {
+		t.Fatalf("coordinator calls = %v, want the queue path", coordinator.calls())
+	}
+	if !coordinator.bodyContaining("SetAVTransportURI", "x-rincon-queue:"+testCoordinatorRINCON+"#0") {
+		t.Errorf("SetAVTransportURI did not carry the coordinator's own RINCON in the queue URI")
+	}
+	if len(own.calls()) != 0 {
+		t.Errorf("own calls = %v, want none - playlist play goes to the coordinator", own.calls())
+	}
+}
+
+// A title no longer in the last-published list must be refused with a
+// message that says so, not the generic "no attribute" a stale enum write
+// would otherwise produce - and must reach the network nowhere.
+func TestActionRefusesUnknownFavouriteTitle(t *testing.T) {
+	own, coordinator := newStubSOAP(t), newStubSOAP(t)
+	d := newRoutingTestDevice(t, own, coordinator)
+	d.applyLibrary([]sonos.Item{
+		{ID: "FV:2/0", Title: "Kitchen Radio", URI: "x-sonosapi-stream:s1"},
+	}, nil)
+
+	req := &clientsapi.ActionRequest{ServiceId: "favourites", Values: []*clientsapi.Value{
+		{Id: "play", Enum: &clientsapi.EnumValue{Value: "Not A Favourite"}},
+	}}
+	err := d.dev.HandleAction(req, nil)
+	if err == nil {
+		t.Fatal("want an error for a title that is not in the current favourites list")
+	}
+	if !strings.Contains(err.Error(), "Not A Favourite") {
+		t.Errorf("error = %v, want it to name the unknown title", err)
+	}
+	if len(coordinator.calls()) != 0 || len(own.calls()) != 0 {
+		t.Errorf("calls = coordinator %v, own %v, want none - refused before any network call",
+			coordinator.calls(), own.calls())
 	}
 }

@@ -50,11 +50,17 @@ const (
 )
 
 // coordinatorResolver returns a client for the coordinator of the group
-// rincon currently belongs to. Every transport-related call goes to the
-// coordinator - a member accepts it and does nothing useful - and the
-// household already knows the grouping, so this is a lookup rather than a
-// sonos.Client.Coordinator round trip per action.
-type coordinatorResolver func(rincon string) (*sonos.Client, error)
+// rincon currently belongs to, and the coordinator's own RINCON. Every
+// transport-related call goes to the coordinator - a member accepts it and
+// does nothing useful - and the household already knows the grouping, so
+// this is a lookup rather than a sonos.Client.Coordinator round trip per
+// action.
+//
+// The RINCON travels alongside the client because PlayItem's queue path
+// needs it to build an x-rincon-queue: URI - Manager.coordinatorFor already
+// has it for free from household.Player.Coordinator, so it is threaded
+// through here rather than asked for again with a Locate round trip.
+type coordinatorResolver func(rincon string) (*sonos.Client, string, error)
 
 // roomResolver returns a client for a visible player named zoneName, for
 // joining a group by room name. It does not have to be the room's
@@ -97,6 +103,17 @@ type Device struct {
 	source *services.Enum
 	group  *services.Enum
 
+	favourites     *services.Generic
+	favouritesPlay *attributes.Enum
+	playlists      *services.Generic
+	playlistsPlay  *attributes.Enum
+	// byTitle map title back to the Item it came from, guarded by mu since
+	// Manager.refreshLibrary replaces them from its own goroutine. Nil until
+	// the first applyLibrary, the same as any Optional attribute that has
+	// nothing to say yet.
+	favouritesByTitle map[string]sonos.Item
+	playlistsByTitle  map[string]sonos.Item
+
 	battery  *services.Battery
 	charging *attributes.Bool
 }
@@ -136,6 +153,8 @@ func NewDevice(k Known, coordinatorFor coordinatorResolver, roomClient roomResol
 	d.addVolume()
 	d.addSource()
 	d.addGroup()
+	d.addFavourites()
+	d.addPlaylists()
 	if k.HasBattery {
 		d.addBattery()
 	}
@@ -216,7 +235,7 @@ func (d *Device) addPlayback() {
 // "transitioning" is refused: it is something a player answers with, not
 // something a caller can ask it to become.
 func (d *Device) setState(ctx context.Context, value string) error {
-	client, err := d.coordinatorFor(d.rincon)
+	client, _, err := d.coordinatorFor(d.rincon)
 	if err != nil {
 		return err
 	}
@@ -237,7 +256,7 @@ func (d *Device) setState(ctx context.Context, value string) error {
 // skip sends Next or Previous to the coordinator - never the player itself,
 // which would accept the call and do nothing.
 func (d *Device) skip(ctx context.Context, forward bool) error {
-	client, err := d.coordinatorFor(d.rincon)
+	client, _, err := d.coordinatorFor(d.rincon)
 	if err != nil {
 		return err
 	}
@@ -302,14 +321,14 @@ func (d *Device) addVolume() {
 			return d.ownClient().SetMute(ctx, val.GetBool().GetValue())
 		},
 		"group_level": func(ctx context.Context, val *clientsapi.Value) error {
-			client, err := d.coordinatorFor(d.rincon)
+			client, _, err := d.coordinatorFor(d.rincon)
 			if err != nil {
 				return err
 			}
 			return client.SetGroupVolume(ctx, int(val.GetInt().GetValue()))
 		},
 		"group_muted": func(ctx context.Context, val *clientsapi.Value) error {
-			client, err := d.coordinatorFor(d.rincon)
+			client, _, err := d.coordinatorFor(d.rincon)
 			if err != nil {
 				return err
 			}
@@ -438,6 +457,118 @@ func (d *Device) applyGrouping(ctx context.Context, options []string, value stri
 	} else {
 		d.log.Debugf("read group mute: %s", err)
 	}
+}
+
+func (d *Device) addFavourites() {
+	d.favourites = services.NewGeneric("favourites")
+	d.favourites.SetAlias("Favourites")
+	// Write-only: picking a favourite has no lasting value to read back - the
+	// web UI renders an enum as a searchable list, the same pattern
+	// woodhouse-bravia's "remote" service uses for a handset's key table.
+	d.favouritesPlay = attributes.NewEnum("play", clientsapi.Permissions_PERM_WRITEONLY, attributes.Required)
+	d.favourites.AddAttribute(d.favouritesPlay)
+	d.favourites.OnAction(d.actionHandler(actionRouter{
+		"play": func(ctx context.Context, val *clientsapi.Value) error {
+			return d.playFavourite(ctx, val.GetEnum().GetValue())
+		},
+	}))
+	d.dev.AddService(d.favourites)
+}
+
+func (d *Device) addPlaylists() {
+	d.playlists = services.NewGeneric("playlists")
+	d.playlists.SetAlias("Playlists")
+	d.playlistsPlay = attributes.NewEnum("play", clientsapi.Permissions_PERM_WRITEONLY, attributes.Required)
+	d.playlists.AddAttribute(d.playlistsPlay)
+	d.playlists.OnAction(d.actionHandler(actionRouter{
+		"play": func(ctx context.Context, val *clientsapi.Value) error {
+			return d.playPlaylist(ctx, val.GetEnum().GetValue())
+		},
+	}))
+	d.dev.AddService(d.playlists)
+}
+
+// applyLibrary refreshes the favourites and playlists pickers with what the
+// household currently has.
+//
+// Both lists are household-wide - FV:2 and SQ: answer the same for every
+// player - so Manager owns them and pushes the result to every device here,
+// rather than each device browsing ContentDirectory for itself. Duplicate
+// titles keep the first and drop the rest, the same rule groupOptions applies
+// to room names that collide.
+func (d *Device) applyLibrary(favourites, playlists []sonos.Item) {
+	d.mu.Lock()
+	d.favouritesByTitle = itemsByTitle(favourites)
+	d.playlistsByTitle = itemsByTitle(playlists)
+	d.mu.Unlock()
+
+	d.favouritesPlay.SetOptions(itemTitles(favourites))
+	d.playlistsPlay.SetOptions(itemTitles(playlists))
+}
+
+// itemsByTitle indexes a list for playFavourite/playPlaylist to resolve a
+// picked title against, keeping the first of any duplicate.
+func itemsByTitle(items []sonos.Item) map[string]sonos.Item {
+	byTitle := make(map[string]sonos.Item, len(items))
+	for _, item := range items {
+		if _, exists := byTitle[item.Title]; exists {
+			continue
+		}
+		byTitle[item.Title] = item
+	}
+	return byTitle
+}
+
+// itemTitles is the option list for an enum built from items, in order, with
+// a duplicate title dropped rather than offered twice.
+func itemTitles(items []sonos.Item) []string {
+	seen := make(map[string]bool, len(items))
+	titles := make([]string, 0, len(items))
+	for _, item := range items {
+		if seen[item.Title] {
+			continue
+		}
+		seen[item.Title] = true
+		titles = append(titles, item.Title)
+	}
+	return titles
+}
+
+// playFavourite resolves title against the last favourites list applyLibrary
+// published and plays it. A title no longer in the list is refused with a
+// message that says so, rather than the generic "no attribute" a stale enum
+// value would otherwise produce.
+func (d *Device) playFavourite(ctx context.Context, title string) error {
+	d.mu.Lock()
+	item, ok := d.favouritesByTitle[title]
+	d.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("%q is not a favourite woodhouse currently knows about", title)
+	}
+	return d.playLibraryItem(ctx, item)
+}
+
+// playPlaylist is playFavourite's counterpart for the playlists list.
+func (d *Device) playPlaylist(ctx context.Context, title string) error {
+	d.mu.Lock()
+	item, ok := d.playlistsByTitle[title]
+	d.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("%q is not a playlist woodhouse currently knows about", title)
+	}
+	return d.playLibraryItem(ctx, item)
+}
+
+// playLibraryItem sends item to the coordinator - never this player itself,
+// the same rule every other transport action follows (see setState) - with
+// the coordinator's own RINCON for PlayItem's queue path to build an
+// x-rincon-queue: URI from.
+func (d *Device) playLibraryItem(ctx context.Context, item sonos.Item) error {
+	client, coordinatorID, err := d.coordinatorFor(d.rincon)
+	if err != nil {
+		return err
+	}
+	return client.PlayItem(ctx, item, coordinatorID)
 }
 
 func (d *Device) addBattery() {

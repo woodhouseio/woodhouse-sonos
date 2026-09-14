@@ -35,6 +35,11 @@ Commands:
   watch                  subscribe to every player and print changes as they happen
   household              run the household model and print what it sees as it changes
 
+  favourites                      list the household's Sonos favourites
+  playlists                       list the household's playlists
+  favourite <name>                play a favourite on the named player's group
+  playlist <name>                 play a playlist on the named player's group
+
   play|pause|stop|next|prev       control the named player's group
   seek <target>                   "1:23", "0:01:23" or "track 4"
   playmode [mode]                 NORMAL, REPEAT_ALL, REPEAT_ONE, SHUFFLE_NOREPEAT,
@@ -104,6 +109,16 @@ func main() {
 		refuseArgs(command, args)
 		// Same reasoning as watch: no deadline beyond -for or an interrupt.
 		err = householdCommand(*host, *watchFor)
+	case "favourites":
+		refuseArgs(command, args)
+		err = listLibrary(ctx, *host, *timeout, sonos.FavouritesObjectID, *asJSON)
+	case "playlists":
+		refuseArgs(command, args)
+		err = listLibrary(ctx, *host, *timeout, sonos.PlaylistsObjectID, *asJSON)
+	case "favourite":
+		err = playLibraryCommand(ctx, args, *room, *host, *timeout, sonos.FavouritesObjectID, "favourite")
+	case "playlist":
+		err = playLibraryCommand(ctx, args, *room, *host, *timeout, sonos.PlaylistsObjectID, "playlist")
 	case "play", "pause", "stop", "next", "prev":
 		refuseArgs(command, args)
 		err = transportCommand(ctx, command, *room, *host, *timeout)
@@ -322,6 +337,33 @@ func showState(ctx context.Context, host string, timeout time.Duration, asJSON b
 			fmt.Fprintf(w, "  %s\t\t\t%s\t\t\n",
 				member.Room, volumeText(member.Volume, member.Muted))
 		}
+	}
+	return w.Flush()
+}
+
+// listLibrary lists what objectID's Browse returns - favourites or playlists.
+// Both are household-wide, so, like topology and state, this needs no -room:
+// whichever player answers first has the same list as any other.
+func listLibrary(ctx context.Context, host string, timeout time.Duration, objectID string, asJSON bool) error {
+	if host == "" {
+		var err error
+		host, err = anyPlayer(ctx, timeout)
+		if err != nil {
+			return err
+		}
+	}
+	items, err := sonos.New(host).Browse(ctx, objectID)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return encode(items)
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "TITLE\tCLASS\tURI")
+	for _, item := range items {
+		fmt.Fprintf(w, "%s\t%s\t%s\n", item.Title, item.Class, item.URI)
 	}
 	return w.Flush()
 }
@@ -1076,6 +1118,49 @@ func delegateCommand(ctx context.Context, args []string, room, host string, time
 	}
 	fmt.Printf("%s: handed coordination to %s\n", player.member.ZoneName, other.ZoneName)
 	return printGroupingFrom(ctx, player.client)
+}
+
+// playLibraryCommand plays the named favourite or playlist on the target's
+// coordinator - the same player transportCommand and the rest of the control
+// commands resolve to. objectID says which list (FavouritesObjectID or
+// PlaylistsObjectID) to look the name up in; label is what error messages and
+// the usage text call it.
+func playLibraryCommand(ctx context.Context, args []string, room, host string, timeout time.Duration, objectID, label string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("%s needs one name, e.g. %q", label, label+` "Dinner Party"`)
+	}
+	player, err := target(ctx, room, host, timeout)
+	if err != nil {
+		return err
+	}
+	items, err := player.client.Browse(ctx, objectID)
+	if err != nil {
+		return err
+	}
+	item, err := itemByTitle(items, args[0])
+	if err != nil {
+		return err
+	}
+	coordinator, err := player.client.Coordinator(ctx)
+	if err != nil {
+		return fmt.Errorf("%s: %w", player.group.Name(), err)
+	}
+	if err := coordinator.PlayItem(ctx, item, player.group.Coordinator); err != nil {
+		return fmt.Errorf("%s: %w", player.group.Name(), err)
+	}
+	fmt.Printf("%s: playing %s %q\n", player.group.Name(), label, item.Title)
+	return nil
+}
+
+// itemByTitle finds an item by exact title, the way a person names a
+// favourite or playlist rather than by its Sonos ObjectID.
+func itemByTitle(items []sonos.Item, title string) (sonos.Item, error) {
+	for _, item := range items {
+		if item.Title == title {
+			return item, nil
+		}
+	}
+	return sonos.Item{}, fmt.Errorf("no %q in the list", title)
 }
 
 // renameCommand changes the target player's room name and prints what it was

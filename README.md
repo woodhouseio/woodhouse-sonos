@@ -97,6 +97,8 @@ see the event notes below.
 | `source` | queue, radio, line-in, TV, or following another player |
 | `group` | which room this one is playing with, or standalone |
 | `battery` | portables only: level, and whether it is charging |
+| `favourites` | the household's Sonos favourites: pick one to play it here |
+| `playlists` | the household's Sonos playlists, the same way |
 
 **Only visible players become devices.** A bonded satellite, the silent half
 of a stereo pair and a BOOST all answer discovery like any other player, and
@@ -119,6 +121,26 @@ membership and favourites hang off it.
 
 The name comes from the topology's `ZoneName`, never from the description
 document, which can still be reporting the old name hours after a rename.
+
+### Favourites and playlists
+
+Both lists are household-wide - `ContentDirectory` answers the same from
+every player - so the bridge reads them from whichever player is online,
+every five minutes, and offers the titles on every device as a write-only
+picker. Picking one starts it in that player's group. The lists are cached
+under `sonos.library`, so a restart does not leave the pickers empty until a
+speaker answers.
+
+How a favourite starts depends on what it is. A radio station, a stream, a
+line-in, the TV or an audiobook goes straight to the transport, with the
+`r:resMD` the favourite carries sent back as its metadata word for word. An
+album, a track or a service playlist is cleared into the queue first and
+played from the top, which is what the Sonos app does too. Sonos playlists
+always take the queue path.
+
+`sonosctl favourites` and `sonosctl playlists` list them;
+`sonosctl -room Kitchen favourite "Kitchen Radio"` and
+`sonosctl -room Kitchen playlist "Dinner Party"` play one by hand.
 
 ### Renaming
 

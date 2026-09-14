@@ -208,7 +208,17 @@ each service carries, and how grouping reads.
   different transport - TLS, a websocket, and a well-known API key - so it is a
   separate piece of work, not an extension of the SOAP client.
 - **Favourites and playlists** through `ContentDirectory`, so something other
-  than what is already queued can be started.
+  than what is already queued can be started - built, awaiting a live run.
+  `Browse` on `FV:2` and `SQ:`, household-wide, so the Manager reads them
+  from any online player every five minutes and pushes the titles to every
+  device as write-only enums, the way bravia's `remote` offers a key table.
+  A favourite carries `r:resMD`, which is the metadata to send back verbatim;
+  a playlist carries none, so the minimal document SoCo builds is sent
+  instead. Radio, streams, line-in, TV and audiobooks go straight to
+  `SetAVTransportURI`; everything else is cleared into the queue and played
+  from track 1. Fault 804 on an already-empty queue is the state wanted and
+  is swallowed. No `ContentDirectory` subscription yet - a five-minute
+  re-browse is one small SOAP call, and favourites do not change often.
 - **Renaming a player from woodhouse** through `DeviceProperties` - done.
   `SetZoneAttributes` takes the name, the icon and a configuration string
   together, and nothing documents whether writing the icon as empty - which is

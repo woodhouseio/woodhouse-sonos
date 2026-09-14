@@ -22,6 +22,10 @@ const (
 	// FaultCodeNotCoordinator is what a group member answers to a transport
 	// call that only its coordinator can act on.
 	FaultCodeNotCoordinator = 800
+	// FaultCodeQueueEmpty is what RemoveAllTracksFromQueue answers when the
+	// queue already has nothing in it - the state that call wants anyway, so
+	// PlayItem treats it as success rather than failure.
+	FaultCodeQueueEmpty = 804
 )
 
 // Sentinel errors, so a caller can branch with errors.Is rather than
@@ -41,6 +45,9 @@ var (
 	// ErrNotCoordinator is what a group member answers to a transport call
 	// that only its coordinator can act on.
 	ErrNotCoordinator = errors.New("sonos: not a coordinator")
+	// ErrQueueEmpty is what RemoveAllTracksFromQueue answers on a queue that
+	// is already empty - not a failure, just the state asked for.
+	ErrQueueEmpty = errors.New("sonos: queue already empty")
 )
 
 // faultMeaning names the codes worth explaining in (*Fault).Error, beyond
@@ -59,6 +66,7 @@ var faultMeaning = map[int]string{
 	FaultCodeResourceNotFound:       "resource not found",
 	FaultCodeInvalidInstanceID:      "invalid InstanceID",
 	FaultCodeNotCoordinator:         "command not supported or not a coordinator",
+	FaultCodeQueueEmpty:             "queue already empty",
 }
 
 // faultSentinel maps a wire code to the sentinel error it means. Codes with
@@ -74,6 +82,7 @@ var faultSentinel = map[int]error{
 	FaultCodeIllegalSeekTarget:      ErrIllegalSeekTarget,
 	FaultCodePlayModeNotSupported:   ErrPlayModeNotSupported,
 	FaultCodeNotCoordinator:         ErrNotCoordinator,
+	FaultCodeQueueEmpty:             ErrQueueEmpty,
 }
 
 // Is lets errors.Is(err, sonos.ErrTransitionNotAvailable) see through a

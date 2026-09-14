@@ -21,6 +21,18 @@ const (
 	// groupVolumeTimeout bounds the GroupRenderingControl reads a grouping
 	// refresh makes on whichever player now coordinates a multi-member group.
 	groupVolumeTimeout = 10 * time.Second
+	// libraryRefresh is how often favourites and playlists are re-browsed.
+	// No ContentDirectory subscription exists yet to push a change as it
+	// happens, and a Browse is one small SOAP call, so polling this rarely is
+	// a trade worth making rather than building the subscription now.
+	libraryRefresh = 5 * time.Minute
+	// libraryRetry is how long to wait before trying again when no player was
+	// online yet to ask - shorter than libraryRefresh, since "nothing is
+	// online" is exactly the startup condition this exists to recover from
+	// quickly.
+	libraryRetry = 10 * time.Second
+	// libraryTimeout bounds one Browse of FV:2 or SQ:.
+	libraryTimeout = 30 * time.Second
 )
 
 // Manager keeps a woodhouse device running for every visible player in a
@@ -37,6 +49,12 @@ type Manager struct {
 	// known is every player this bridge has met, so one switched off at the
 	// wall still appears rather than waiting to be rediscovered.
 	known map[string]Known
+	// favourites and playlists are the household's current lists, household-
+	// wide rather than per-player - see refreshLibrary - pushed to every
+	// device and cached under sonos.library so a restart does not leave both
+	// pickers empty until a player is reachable again.
+	favourites []sonos.Item
+	playlists  []sonos.Item
 }
 
 // NewManager builds a Manager that registers what the household finds with
@@ -66,6 +84,7 @@ func NewManager(bridge *bridges.Bridge, store Store, seed []string) *Manager {
 // main.go runs tv.Manager.
 func (m *Manager) Run(ctx context.Context) {
 	m.restore()
+	go m.runLibrary(ctx)
 	if err := m.household.Run(ctx); err != nil {
 		m.log.Warnf("household stopped: %s", err)
 	}
@@ -79,6 +98,15 @@ func (m *Manager) Run(ctx context.Context) {
 // on. It is published straight away, offline until the household proves
 // otherwise, the same reasoning as woodhouse-bravia's tv.Manager.restore.
 func (m *Manager) restore() {
+	favourites, playlists, err := LoadLibrary(m.store)
+	if err != nil {
+		m.log.Warnf("could not read favourites and playlists: %s", err)
+	} else {
+		m.mu.Lock()
+		m.favourites, m.playlists = favourites, playlists
+		m.mu.Unlock()
+	}
+
 	known, err := LoadKnown(m.store)
 	if err != nil {
 		m.log.Warnf("could not read known players: %s", err)
@@ -131,7 +159,21 @@ func (m *Manager) register(id string, dev *Device) bool {
 		dev.Bridged().Close()
 		return false
 	}
+	// Pushed straight away rather than waiting for the next libraryRefresh
+	// tick, which is what keeps a freshly restored or newly found device's
+	// pickers from sitting empty for up to five minutes when the household
+	// already has an answer.
+	m.applyLibraryToDevice(dev)
 	return true
+}
+
+// applyLibraryToDevice pushes whatever favourites and playlists Manager
+// currently holds onto dev.
+func (m *Manager) applyLibraryToDevice(dev *Device) {
+	m.mu.Lock()
+	favourites, playlists := m.favourites, m.playlists
+	m.mu.Unlock()
+	dev.applyLibrary(favourites, playlists)
 }
 
 // handleChange is household's OnChange callback.
@@ -300,23 +342,23 @@ func (m *Manager) remember(k Known) {
 	}
 }
 
-// coordinatorFor resolves rincon's group coordinator to a client, backed by
-// the household's own model rather than a network round trip - see
-// sonos.Client.Coordinator, which this exists to avoid paying for on every
-// action.
-func (m *Manager) coordinatorFor(rincon string) (*sonos.Client, error) {
+// coordinatorFor resolves rincon's group coordinator to a client and the
+// coordinator's own RINCON, backed by the household's own model rather than a
+// network round trip - see sonos.Client.Coordinator, which this exists to
+// avoid paying for on every action.
+func (m *Manager) coordinatorFor(rincon string) (*sonos.Client, string, error) {
 	p, ok := m.household.Player(rincon)
 	if !ok {
-		return nil, fmt.Errorf("player %s not known", rincon)
+		return nil, "", fmt.Errorf("player %s not known", rincon)
 	}
 	if p.Coordinator == "" {
-		return nil, fmt.Errorf("player %s has no known coordinator", rincon)
+		return nil, "", fmt.Errorf("player %s has no known coordinator", rincon)
 	}
 	coordinator, ok := m.household.Player(p.Coordinator)
 	if !ok || coordinator.Address == "" {
-		return nil, fmt.Errorf("coordinator for %s not known", rincon)
+		return nil, "", fmt.Errorf("coordinator for %s not known", rincon)
 	}
-	return sonos.New(coordinator.Address), nil
+	return sonos.New(coordinator.Address), coordinator.ID, nil
 }
 
 // roomFor resolves a visible player's zone name to a client, for joining a
@@ -430,4 +472,99 @@ func groupSize(target household.Player, all []household.Player) int {
 		}
 	}
 	return n
+}
+
+// runLibrary keeps favourites and playlists refreshed for as long as ctx
+// lasts, on its own goroutine.
+//
+// This is deliberately not driven from handleChange: PlayerOnline would be
+// the obvious trigger, but handleChange runs on household's own event loop
+// goroutine (see its own comment), and a Browse is a SOAP call slow enough
+// that using it there would stall every other player's events until it
+// returned. Retrying on libraryRetry until the first refresh succeeds covers
+// the "once a player is online" half of the requirement without needing that
+// event at all.
+func (m *Manager) runLibrary(ctx context.Context) {
+	for !m.refreshLibrary(ctx) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(libraryRetry):
+		}
+	}
+
+	ticker := time.NewTicker(libraryRefresh)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.refreshLibrary(ctx)
+		}
+	}
+}
+
+// refreshLibrary browses FV:2 and SQ: from any online visible player - the
+// lists are household-wide, so any one of them answers for all of them - and
+// pushes the result to every device. Reports whether a player was reachable
+// to ask at all, which is what runLibrary retries quickly on when it is not.
+func (m *Manager) refreshLibrary(ctx context.Context) bool {
+	address := m.onlinePlayerAddress()
+	if address == "" {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, libraryTimeout)
+	defer cancel()
+	client := sonos.New(address)
+	favourites, err := client.Favourites(ctx)
+	if err != nil {
+		m.log.Warnf("read favourites: %s", err)
+		return true
+	}
+	playlists, err := client.Playlists(ctx)
+	if err != nil {
+		m.log.Warnf("read playlists: %s", err)
+		return true
+	}
+
+	m.recordLibrary(favourites, playlists)
+	return true
+}
+
+// recordLibrary is refreshLibrary's non-network half: push what was read onto
+// every device, and rewrite the store only when something actually changed -
+// the same short circuit remember applies to known.go, kept separate here so
+// a test can drive it without a household or a live player to browse.
+func (m *Manager) recordLibrary(favourites, playlists []sonos.Item) {
+	m.mu.Lock()
+	changed := !sameLibrary(m.favourites, favourites) || !sameLibrary(m.playlists, playlists)
+	m.favourites, m.playlists = favourites, playlists
+	devices := make([]*Device, 0, len(m.devices))
+	for _, dev := range m.devices {
+		devices = append(devices, dev)
+	}
+	m.mu.Unlock()
+
+	for _, dev := range devices {
+		dev.applyLibrary(favourites, playlists)
+	}
+	if changed {
+		if err := SaveLibrary(m.store, favourites, playlists); err != nil {
+			m.log.Warnf("could not record favourites and playlists: %s", err)
+		}
+	}
+}
+
+// onlinePlayerAddress finds one player currently online to ask about the
+// household's favourites and playlists - any of them will do, since
+// ContentDirectory answers the same for all of them.
+func (m *Manager) onlinePlayerAddress() string {
+	for _, p := range m.household.Players() {
+		if p.Online && p.Address != "" {
+			return p.Address
+		}
+	}
+	return ""
 }

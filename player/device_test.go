@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +22,8 @@ func testLog() *log.Context {
 	return log.NewContext(log.DefaultLogger, "test", log.FatalLevel+1)
 }
 
-func noCoordinator(string) (*sonos.Client, error) {
-	return nil, errors.New("no coordinator resolver configured for this test")
+func noCoordinator(string) (*sonos.Client, string, error) {
+	return nil, "", errors.New("no coordinator resolver configured for this test")
 }
 
 func noRoom(string) (*sonos.Client, error) {
@@ -474,5 +475,42 @@ func TestApplyBatteryOnlyWhenPresent(t *testing.T) {
 	}
 	if !d.charging.Get() {
 		t.Error("charging should be true")
+	}
+}
+
+// applyLibrary must publish both lists' titles as options, and drop a
+// duplicate title rather than offer it twice - the same rule groupOptions
+// applies to a room name two players happen to share.
+func TestApplyLibrarySetsOptionsAndDedups(t *testing.T) {
+	d := newTestDevice(t, exampleKnownDevice)
+
+	d.applyLibrary(
+		[]sonos.Item{
+			{ID: "FV:2/0", Title: "Kitchen Radio", URI: "x-sonosapi-stream:s1"},
+			{ID: "FV:2/1", Title: "Kitchen Radio", URI: "x-sonosapi-stream:s2"},
+			{ID: "FV:2/2", Title: "Rock & Roll", URI: "x-sonosapi-stream:s3"},
+		},
+		[]sonos.Item{
+			{ID: "SQ:1", Title: "Dinner Party", URI: "file:///x#1"},
+		},
+	)
+
+	gotFavourites := d.favouritesPlay.Pb().GetEnum().GetOptions()
+	wantFavourites := []string{"Kitchen Radio", "Rock & Roll"}
+	if !slices.Equal(gotFavourites, wantFavourites) {
+		t.Errorf("favourites options = %v, want %v (duplicate title dropped)", gotFavourites, wantFavourites)
+	}
+
+	gotPlaylists := d.playlistsPlay.Pb().GetEnum().GetOptions()
+	wantPlaylists := []string{"Dinner Party"}
+	if !slices.Equal(gotPlaylists, wantPlaylists) {
+		t.Errorf("playlists options = %v, want %v", gotPlaylists, wantPlaylists)
+	}
+
+	// The first of a duplicate title is kept, not the last - the same as
+	// itemsByTitle's own rule.
+	favourite, ok := d.favouritesByTitle["Kitchen Radio"]
+	if !ok || favourite.ID != "FV:2/0" {
+		t.Errorf("favouritesByTitle[Kitchen Radio] = %+v, ok=%v, want the first match FV:2/0", favourite, ok)
 	}
 }
