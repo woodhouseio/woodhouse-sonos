@@ -4,8 +4,8 @@
 # the Taskfile too.
 #
 # The paths below are placeholders. They match what `task init-deploy`
-# defaults to - DEPLOY_DIR of ~/woodhouse/, with the binary rsynced into a
-# build-<os>-<arch> directory beneath it - so adjust them together.
+# defaults to - DEPLOY_DIR of ~/woodhouse/, which `task deploy` rsyncs the
+# binary straight into - so adjust them together.
 
 [Unit]
 Description=woodhouse-sonos
@@ -14,8 +14,8 @@ After=network-online.target
 [Service]
 # The store path below is relative, so it is created here rather than in
 # whatever directory systemd happens to start in.
-WorkingDirectory=/home/user/woodhouse/build-linux-amd64
-ExecStart=/home/user/woodhouse/build-linux-amd64/woodhouse-sonos \
+WorkingDirectory=/home/user/woodhouse
+ExecStart=/home/user/woodhouse/woodhouse-sonos \
     --addr localhost:4000 \
     --store sonos.db \
     -v
