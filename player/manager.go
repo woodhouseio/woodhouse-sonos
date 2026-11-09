@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/jimjibone/log"
-	"github.com/jimjibone/wh/v1/bridges"
+	"github.com/jimjibone/wh/v2/bridges"
 	"github.com/jimjibone/woodhouse-sonos/discovery"
 	"github.com/jimjibone/woodhouse-sonos/household"
 	"github.com/jimjibone/woodhouse-sonos/sonos"
@@ -19,7 +19,8 @@ const (
 	// first adopting a player - see Manager.adopt.
 	describeTimeout = 10 * time.Second
 	// groupVolumeTimeout bounds the GroupRenderingControl reads a grouping
-	// refresh makes on whichever player now coordinates a multi-member group.
+	// refresh makes, via the coordinator, for every member of a multi-member
+	// group.
 	groupVolumeTimeout = 10 * time.Second
 	// libraryRefresh is how often favourites and playlists are re-browsed.
 	// No ContentDirectory subscription exists yet to push a change as it
@@ -125,6 +126,10 @@ func (m *Manager) restore() {
 
 func (m *Manager) adoptKnown(k Known) {
 	id := DeviceID(k.ID)
+	if id == "" {
+		m.log.Warnf("ignoring known player %q: no usable RINCON", k.ZoneName)
+		return
+	}
 	dev := NewDevice(k, m.coordinatorFor, m.roomFor, m.httpClient)
 	if !m.register(id, dev) {
 		return
@@ -210,6 +215,10 @@ func (m *Manager) adopt(p household.Player) {
 		return
 	}
 	id := DeviceID(p.ID)
+	if id == "" {
+		m.log.Warnf("ignoring player %q: no usable RINCON", p.Name)
+		return
+	}
 
 	m.mu.Lock()
 	dev, exists := m.devices[id]
@@ -404,14 +413,14 @@ func (m *Manager) refreshGrouping() {
 			continue
 		}
 		size := groupSize(p, players)
-		coordinates := p.Coordinator == p.ID && size > 1
+		grouped := size > 1
 
 		// One timeout per player, not one shared across the whole loop - a
 		// household with several groups would otherwise let the later
 		// coordinators' reads inherit an almost-expired deadline left over
 		// from the earlier ones.
 		ctx, cancel := context.WithTimeout(context.Background(), groupVolumeTimeout)
-		dev.applyGrouping(ctx, groupOptions(p, players, size), groupValue(p, byID, size), coordinates)
+		dev.applyGrouping(ctx, groupOptions(p, players, size), groupValue(p, byID, size), grouped)
 		cancel()
 	}
 }

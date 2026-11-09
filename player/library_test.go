@@ -100,10 +100,8 @@ func TestRecordLibraryAppliesToEveryDevice(t *testing.T) {
 
 	m.recordLibrary(exampleFavourites, examplePlaylists)
 
-	if got := dev.favouritesPlay.Pb().GetEnum().GetOptions(); !slices.Equal(got, []string{"Kitchen Radio", "Rock & Roll"}) {
-		t.Errorf("favourites options = %v", got)
-	}
-	if got := dev.playlistsPlay.Pb().GetEnum().GetOptions(); !slices.Equal(got, []string{"Dinner Party"}) {
-		t.Errorf("playlists options = %v", got)
+	got := sourceNames(dev)
+	if want := []string{"Kitchen Radio", "Rock & Roll", "Dinner Party"}; !slices.Equal(got, want) {
+		t.Errorf("source names = %v, want %v", got, want)
 	}
 }

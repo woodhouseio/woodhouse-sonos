@@ -11,7 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	clientsapi "github.com/jimjibone/woodhouse-api/go/v1/clients"
+	clientsapi "github.com/jimjibone/woodhouse-api/go/v2/clients"
+	"github.com/jimjibone/woodhouse-api/values"
 	"github.com/jimjibone/woodhouse-sonos/sonos"
 )
 
@@ -25,6 +26,9 @@ type stubSOAP struct {
 	actions []string
 	bodies  []string
 	srv     *httptest.Server
+	// replies is the inner XML of the response, per action name. An action
+	// not listed gets an empty response.
+	replies map[string]string
 }
 
 func newStubSOAP(t *testing.T) *stubSOAP {
@@ -38,11 +42,12 @@ func newStubSOAP(t *testing.T) *stubSOAP {
 		s.mu.Lock()
 		s.actions = append(s.actions, action)
 		s.bodies = append(s.bodies, body.String())
+		reply := s.replies[action]
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "text/xml")
 		fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">`+
-			`<s:Body><u:%sResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"></u:%sResponse></s:Body></s:Envelope>`,
-			action, action)
+			`<s:Body><u:%sResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">%s</u:%sResponse></s:Body></s:Envelope>`,
+			action, reply, action)
 	}))
 	t.Cleanup(s.srv.Close)
 	return s
@@ -83,7 +88,7 @@ func (s *stubSOAP) bodyContaining(action, substr string) bool {
 // testCoordinatorRINCON is the coordinator RINCON handed back alongside the
 // coordinator client in tests - a fictional address, never dialed, since
 // PlayItem's queue path only needs it to build an x-rincon-queue: URI.
-const testCoordinatorRINCON = "RINCON_000ACOORD001400"
+const testCoordinatorRINCON = "RINCON_000000000000002400"
 
 // newRoutingTestDevice wires a device with distinguishable own/coordinator
 // servers, so a test can tell which one an action reached.
@@ -98,16 +103,33 @@ func newRoutingTestDevice(t *testing.T, own, coordinator *stubSOAP) *Device {
 	return d
 }
 
+// writeRequest is what core sends for a write to one attribute.
+func writeRequest(service, attr string, v *clientsapi.Value) *clientsapi.ActionRequest {
+	return &clientsapi.ActionRequest{
+		EndpointId: playerEndpointID, ServiceId: service,
+		Action: &clientsapi.ActionRequest_Write{Write: &clientsapi.WriteAction{
+			Values: []*clientsapi.FieldValue{values.Field(attr, v)},
+		}},
+	}
+}
+
+// commandRequest is what core sends to run a command.
+func commandRequest(service, command string, params ...*clientsapi.FieldValue) *clientsapi.ActionRequest {
+	return &clientsapi.ActionRequest{
+		EndpointId: playerEndpointID, ServiceId: service,
+		Action: &clientsapi.ActionRequest_Command{Command: &clientsapi.CommandAction{
+			Id: command, Params: params,
+		}},
+	}
+}
+
 // Level and mute are per-player: they must go to the player's own address,
 // never the coordinator's, even while grouped.
 func TestActionRoutesLevelAndMutedToOwnPlayer(t *testing.T) {
 	own, coordinator := newStubSOAP(t), newStubSOAP(t)
 	d := newRoutingTestDevice(t, own, coordinator)
 
-	req := &clientsapi.ActionRequest{ServiceId: "volume", Values: []*clientsapi.Value{
-		{Id: "level", Int: &clientsapi.IntValue{Value: 50}},
-	}}
-	if err := d.dev.HandleAction(req, nil); err != nil {
+	if _, err := d.dev.HandleAction(writeRequest("volume", "level", values.Int(50)), nil); err != nil {
 		t.Fatalf("HandleAction(level): %v", err)
 	}
 	if !own.called("SetVolume") {
@@ -117,14 +139,32 @@ func TestActionRoutesLevelAndMutedToOwnPlayer(t *testing.T) {
 		t.Errorf("coordinator calls = %v, want none - level is per-player", coordinator.calls())
 	}
 
-	req = &clientsapi.ActionRequest{ServiceId: "volume", Values: []*clientsapi.Value{
-		{Id: "muted", Bool: &clientsapi.BoolValue{Value: true}},
-	}}
-	if err := d.dev.HandleAction(req, nil); err != nil {
+	if _, err := d.dev.HandleAction(writeRequest("volume", "muted", values.Bool(true)), nil); err != nil {
 		t.Fatalf("HandleAction(muted): %v", err)
 	}
 	if !own.called("SetMute") {
 		t.Errorf("own calls = %v, want SetMute", own.calls())
+	}
+}
+
+// step moves the player's own level, not the group's.
+func TestActionRoutesStepToOwnPlayer(t *testing.T) {
+	own, coordinator := newStubSOAP(t), newStubSOAP(t)
+	own.replies = map[string]string{"SetRelativeVolume": "<NewVolume>25</NewVolume>"}
+	d := newRoutingTestDevice(t, own, coordinator)
+
+	req := commandRequest("volume", "step", values.Field("delta", values.Int(-5)))
+	if _, err := d.dev.HandleAction(req, nil); err != nil {
+		t.Fatalf("HandleAction(step): %v", err)
+	}
+	if got := d.volume.Level.Get(); got != 25 {
+		t.Errorf("level = %d, want the player's answer 25", got)
+	}
+	if !own.bodyContaining("SetRelativeVolume", "-5") {
+		t.Errorf("own calls = %v, want SetRelativeVolume with -5", own.calls())
+	}
+	if len(coordinator.calls()) != 0 {
+		t.Errorf("coordinator calls = %v, want none", coordinator.calls())
 	}
 }
 
@@ -134,10 +174,7 @@ func TestActionRoutesGroupVolumeToCoordinator(t *testing.T) {
 	own, coordinator := newStubSOAP(t), newStubSOAP(t)
 	d := newRoutingTestDevice(t, own, coordinator)
 
-	req := &clientsapi.ActionRequest{ServiceId: "volume", Values: []*clientsapi.Value{
-		{Id: "group_level", Int: &clientsapi.IntValue{Value: 30}},
-	}}
-	if err := d.dev.HandleAction(req, nil); err != nil {
+	if _, err := d.dev.HandleAction(writeRequest("volume", "group_level", values.Int(30)), nil); err != nil {
 		t.Fatalf("HandleAction(group_level): %v", err)
 	}
 	if !coordinator.called("SetGroupVolume") {
@@ -147,10 +184,7 @@ func TestActionRoutesGroupVolumeToCoordinator(t *testing.T) {
 		t.Errorf("own calls = %v, want none - group volume goes to the coordinator", own.calls())
 	}
 
-	req = &clientsapi.ActionRequest{ServiceId: "volume", Values: []*clientsapi.Value{
-		{Id: "group_muted", Bool: &clientsapi.BoolValue{Value: true}},
-	}}
-	if err := d.dev.HandleAction(req, nil); err != nil {
+	if _, err := d.dev.HandleAction(writeRequest("volume", "group_muted", values.Bool(true)), nil); err != nil {
 		t.Fatalf("HandleAction(group_muted): %v", err)
 	}
 	if !coordinator.called("SetGroupMute") {
@@ -158,68 +192,30 @@ func TestActionRoutesGroupVolumeToCoordinator(t *testing.T) {
 	}
 }
 
-// Every transport action goes to the coordinator - a member accepts the call
+// Every transport command goes to the coordinator - a member accepts the call
 // and does nothing useful with it.
 func TestActionRoutesPlaybackToCoordinator(t *testing.T) {
 	own, coordinator := newStubSOAP(t), newStubSOAP(t)
 	d := newRoutingTestDevice(t, own, coordinator)
 
 	for _, tc := range []struct {
-		state, wantAction string
+		command, wantAction string
 	}{
-		{statePlaying, "Play"},
-		{statePaused, "Pause"},
-		{stateStopped, "Stop"},
+		{"play", "Play"},
+		{"pause", "Pause"},
+		{"stop", "Stop"},
+		{"next", "Next"},
+		{"previous", "Previous"},
 	} {
-		req := &clientsapi.ActionRequest{ServiceId: "playback", Values: []*clientsapi.Value{
-			{Id: "state", Enum: &clientsapi.EnumValue{Value: tc.state}},
-		}}
-		if err := d.dev.HandleAction(req, nil); err != nil {
-			t.Fatalf("HandleAction(state=%s): %v", tc.state, err)
+		if _, err := d.dev.HandleAction(commandRequest("media_playback", tc.command), nil); err != nil {
+			t.Fatalf("HandleAction(%s): %v", tc.command, err)
 		}
 		if !coordinator.called(tc.wantAction) {
-			t.Errorf("state=%s: coordinator calls = %v, want %s", tc.state, coordinator.calls(), tc.wantAction)
+			t.Errorf("%s: coordinator calls = %v, want %s", tc.command, coordinator.calls(), tc.wantAction)
 		}
 	}
 	if len(own.calls()) != 0 {
 		t.Errorf("own calls = %v, want none - transport goes to the coordinator", own.calls())
-	}
-
-	for _, tc := range []struct {
-		attr, wantAction string
-	}{
-		{"next", "Next"},
-		{"previous", "Previous"},
-	} {
-		req := &clientsapi.ActionRequest{ServiceId: "playback", Values: []*clientsapi.Value{
-			{Id: tc.attr, Bool: &clientsapi.BoolValue{Value: true}},
-		}}
-		if err := d.dev.HandleAction(req, nil); err != nil {
-			t.Fatalf("HandleAction(%s): %v", tc.attr, err)
-		}
-		if !coordinator.called(tc.wantAction) {
-			t.Errorf("%s: coordinator calls = %v, want %s", tc.attr, coordinator.calls(), tc.wantAction)
-		}
-	}
-}
-
-// "transitioning" is something a player reports, not something a caller can
-// ask it to become.
-func TestSetStateRefusesTransitioning(t *testing.T) {
-	own, coordinator := newStubSOAP(t), newStubSOAP(t)
-	d := newRoutingTestDevice(t, own, coordinator)
-	if err := d.setState(context.Background(), stateTransitioning); err == nil {
-		t.Fatal("want an error for writing \"transitioning\" directly")
-	}
-	if len(coordinator.calls()) != 0 {
-		t.Errorf("no network call should have been made: %v", coordinator.calls())
-	}
-}
-
-func TestSetStateUnknownValue(t *testing.T) {
-	d := newRoutingTestDevice(t, newStubSOAP(t), newStubSOAP(t))
-	if err := d.setState(context.Background(), "sideways"); err == nil {
-		t.Fatal("want an error for an unrecognised state")
 	}
 }
 
@@ -236,6 +232,20 @@ func TestSetGroupStandaloneLeavesOwnGroup(t *testing.T) {
 	}
 	if !own.called("BecomeCoordinatorOfStandaloneGroup") {
 		t.Errorf("calls = %v, want BecomeCoordinatorOfStandaloneGroup on the player's own address", own.calls())
+	}
+}
+
+// The group mode write reaches setGroup through the SDK.
+func TestGroupModeWriteLeavesGroup(t *testing.T) {
+	own := newStubSOAP(t)
+	d := newRoutingTestDevice(t, own, newStubSOAP(t))
+	d.group.Value.SetOptions([]string{standalone, "Study"})
+
+	if _, err := d.dev.HandleAction(writeRequest("group", "value", values.Enum(standalone)), nil); err != nil {
+		t.Fatalf("HandleAction(group): %v", err)
+	}
+	if !own.called("BecomeCoordinatorOfStandaloneGroup") {
+		t.Errorf("calls = %v, want BecomeCoordinatorOfStandaloneGroup", own.calls())
 	}
 }
 
@@ -262,35 +272,17 @@ func TestSetGroupUnknownRoomMakesNoNetworkCall(t *testing.T) {
 func TestActionRefusesWhenOffline(t *testing.T) {
 	d := newTestDevice(t, exampleKnownDevice) // starts offline; ownClient points nowhere reachable
 
-	req := &clientsapi.ActionRequest{ServiceId: "volume", Values: []*clientsapi.Value{
-		{Id: "level", Int: &clientsapi.IntValue{Value: 50}},
-	}}
-	err := d.dev.HandleAction(req, nil)
+	_, err := d.dev.HandleAction(writeRequest("volume", "level", values.Int(50)), nil)
 	if err == nil {
 		t.Fatal("want an error for an action on an offline device")
 	}
 	if !strings.Contains(err.Error(), "offline") {
 		t.Errorf("error = %v, want it to say the player is offline", err)
 	}
-}
 
-func TestActionRouterUnknownAttribute(t *testing.T) {
-	router := actionRouter{}
-	err := router.handle(context.Background(), &clientsapi.ActionRequest{
-		ServiceId: "volume", Values: []*clientsapi.Value{{Id: "nope"}},
-	})
-	if err == nil {
-		t.Fatal("want an error for an unknown attribute")
-	}
-	if !strings.Contains(err.Error(), "nope") {
-		t.Errorf("error should name the attribute: %v", err)
-	}
-}
-
-func TestActionRouterNoValues(t *testing.T) {
-	err := actionRouter{}.handle(context.Background(), &clientsapi.ActionRequest{ServiceId: "volume"})
-	if err == nil {
-		t.Fatal("want an error for an action with no values")
+	_, err = d.dev.HandleAction(commandRequest("media_playback", "play"), nil)
+	if err == nil || !strings.Contains(err.Error(), "offline") {
+		t.Errorf("command error = %v, want it to say the player is offline", err)
 	}
 }
 
@@ -323,20 +315,18 @@ func TestActionRoutesFavouritePlayToCoordinator(t *testing.T) {
 	own, coordinator := newStubSOAP(t), newStubSOAP(t)
 	d := newRoutingTestDevice(t, own, coordinator)
 	d.applyLibrary([]sonos.Item{
-		{ID: "FV:2/0", Title: "Kitchen Radio", Class: "object.item.audioItem.audioBroadcast", URI: "x-sonosapi-stream:s1"},
+		{ID: "FV:2/0", Title: "Example Radio", Class: "object.item.audioItem.audioBroadcast", URI: "x-sonosapi-stream:s1"},
 	}, nil)
 
-	req := &clientsapi.ActionRequest{ServiceId: "favourites", Values: []*clientsapi.Value{
-		{Id: "play", Enum: &clientsapi.EnumValue{Value: "Kitchen Radio"}},
-	}}
-	if err := d.dev.HandleAction(req, nil); err != nil {
-		t.Fatalf("HandleAction(favourites play): %v", err)
+	req := commandRequest("media_sources", "play", values.Field("id", values.Text("FV:2/0")))
+	if _, err := d.dev.HandleAction(req, nil); err != nil {
+		t.Fatalf("HandleAction(media_sources play): %v", err)
 	}
 	if !coordinator.called("SetAVTransportURI") || !coordinator.called("Play") {
 		t.Errorf("coordinator calls = %v, want SetAVTransportURI and Play", coordinator.calls())
 	}
 	if len(own.calls()) != 0 {
-		t.Errorf("own calls = %v, want none - favourites play goes to the coordinator", own.calls())
+		t.Errorf("own calls = %v, want none - source play goes to the coordinator", own.calls())
 	}
 }
 
@@ -347,14 +337,12 @@ func TestActionRoutesPlaylistPlayToCoordinatorQueueURI(t *testing.T) {
 	own, coordinator := newStubSOAP(t), newStubSOAP(t)
 	d := newRoutingTestDevice(t, own, coordinator)
 	d.applyLibrary(nil, []sonos.Item{
-		{ID: "SQ:1", Title: "Dinner Party", Class: "object.container.playlistContainer", URI: "file:///jffs/settings/savedqueues.rsq#1"},
+		{ID: "SQ:1", Title: "Example Playlist", Class: "object.container.playlistContainer", URI: "file:///jffs/settings/savedqueues.rsq#1"},
 	})
 
-	req := &clientsapi.ActionRequest{ServiceId: "playlists", Values: []*clientsapi.Value{
-		{Id: "play", Enum: &clientsapi.EnumValue{Value: "Dinner Party"}},
-	}}
-	if err := d.dev.HandleAction(req, nil); err != nil {
-		t.Fatalf("HandleAction(playlists play): %v", err)
+	req := commandRequest("media_sources", "play", values.Field("id", values.Text("SQ:1")))
+	if _, err := d.dev.HandleAction(req, nil); err != nil {
+		t.Fatalf("HandleAction(media_sources play): %v", err)
 	}
 	if !coordinator.called("RemoveAllTracksFromQueue") || !coordinator.called("AddURIToQueue") {
 		t.Fatalf("coordinator calls = %v, want the queue path", coordinator.calls())
@@ -367,25 +355,22 @@ func TestActionRoutesPlaylistPlayToCoordinatorQueueURI(t *testing.T) {
 	}
 }
 
-// A title no longer in the last-published list must be refused with a
-// message that says so, not the generic "no attribute" a stale enum write
-// would otherwise produce - and must reach the network nowhere.
-func TestActionRefusesUnknownFavouriteTitle(t *testing.T) {
+// An id no longer in the last-published list must be refused with a message
+// that says so, and must reach the network nowhere.
+func TestActionRefusesUnknownSourceID(t *testing.T) {
 	own, coordinator := newStubSOAP(t), newStubSOAP(t)
 	d := newRoutingTestDevice(t, own, coordinator)
 	d.applyLibrary([]sonos.Item{
-		{ID: "FV:2/0", Title: "Kitchen Radio", URI: "x-sonosapi-stream:s1"},
+		{ID: "FV:2/0", Title: "Example Radio", URI: "x-sonosapi-stream:s1"},
 	}, nil)
 
-	req := &clientsapi.ActionRequest{ServiceId: "favourites", Values: []*clientsapi.Value{
-		{Id: "play", Enum: &clientsapi.EnumValue{Value: "Not A Favourite"}},
-	}}
-	err := d.dev.HandleAction(req, nil)
+	req := commandRequest("media_sources", "play", values.Field("id", values.Text("FV:2/9")))
+	_, err := d.dev.HandleAction(req, nil)
 	if err == nil {
-		t.Fatal("want an error for a title that is not in the current favourites list")
+		t.Fatal("want an error for an id that is not in the current list")
 	}
-	if !strings.Contains(err.Error(), "Not A Favourite") {
-		t.Errorf("error = %v, want it to name the unknown title", err)
+	if !strings.Contains(err.Error(), "FV:2/9") {
+		t.Errorf("error = %v, want it to name the unknown id", err)
 	}
 	if len(coordinator.calls()) != 0 || len(own.calls()) != 0 {
 		t.Errorf("calls = coordinator %v, own %v, want none - refused before any network call",

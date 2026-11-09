@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jimjibone/log"
+	"github.com/jimjibone/wh/v2/bridges/services"
+	clientsapi "github.com/jimjibone/woodhouse-api/go/v2/clients"
 	"github.com/jimjibone/woodhouse-sonos/household"
 	"github.com/jimjibone/woodhouse-sonos/sonos"
 )
@@ -40,14 +42,25 @@ func newTestDevice(t *testing.T, k Known) *Device {
 func TestDeviceID(t *testing.T) {
 	// woodhouse keys zone membership and favourites off this ID, so it has to
 	// be stable and free of the RINCON_ prefix that reads awkwardly as a key.
-	const want = "sonos000e58c3a8b801400"
-	if got := DeviceID("RINCON_000E58C3A8B801400"); got != want {
+	const want = "sonos000000000abc01400"
+	if got := DeviceID("RINCON_000000000ABC01400"); got != want {
 		t.Errorf("DeviceID = %q, want %q", got, want)
+	}
+	// It must match what the bridge produced before bridges.DeviceID was
+	// used, or every device would be orphaned on upgrade.
+	for _, rincon := range []string{"RINCON_000000000000001400", "RINCON_0000000000ABCDEF01400"} {
+		old := "sonos" + strings.ToLower(strings.TrimPrefix(rincon, "RINCON_"))
+		if got := DeviceID(rincon); got != old {
+			t.Errorf("DeviceID(%q) = %q, v1 gave %q", rincon, got, old)
+		}
+	}
+	if got := DeviceID(""); got != "" {
+		t.Errorf("DeviceID(\"\") = %q, want empty", got)
 	}
 	// The RINCON prefix is always uppercase on the wire, but the hex digits
 	// after it are not guaranteed to be - lowercasing them must not change
 	// the answer, or a restart would orphan the device's zone and favourites.
-	if got := DeviceID("RINCON_000e58c3a8b801400"); got != want {
+	if got := DeviceID("RINCON_000000000abc01400"); got != want {
 		t.Errorf("DeviceID hex case: got %q, want %q", got, want)
 	}
 }
@@ -55,14 +68,14 @@ func TestDeviceID(t *testing.T) {
 // A RINCON without the usual prefix still needs a stable key: the prefix is
 // only ever stripped, never assumed.
 func TestDeviceIDWithoutPrefix(t *testing.T) {
-	got := DeviceID("000E58C3A8B801400")
-	if got != "sonos000e58c3a8b801400" {
+	got := DeviceID("000000000ABC01400")
+	if got != "sonos000000000abc01400" {
 		t.Errorf("DeviceID = %q", got)
 	}
 }
 
 var exampleKnownDevice = Known{
-	ID:              "RINCON_000E58C3A8B801400",
+	ID:              "RINCON_000000000000001400",
 	ZoneName:        "Kitchen",
 	Address:         "192.0.2.10:1400",
 	Location:        "http://192.0.2.10:1400/xml/device_description.xml",
@@ -87,11 +100,14 @@ func TestNewDeviceStartsOffline(t *testing.T) {
 	if got := d.dev.Info.Model.Get(); got != "One SL" {
 		t.Errorf("model = %q", got)
 	}
-	if got := d.dev.Info.WebUrl.Get(); got != "http://192.0.2.10:1400/" {
+	if got := d.dev.Info.WebURL.Get(); got != "http://192.0.2.10:1400/" {
 		t.Errorf("web url = %q", got)
 	}
 	if d.battery != nil {
 		t.Error("no battery service should exist when the known record has none")
+	}
+	if d.dev.Root().Service("battery") != nil {
+		t.Error("no battery service should be on the root endpoint")
 	}
 }
 
@@ -121,7 +137,7 @@ func TestApplyMapsPlayerOntoAttributes(t *testing.T) {
 		Track: &sonos.TrackMetadata{
 			Title: "Test Track", Artist: "Test Artist", Album: "Test Album",
 		},
-		Media:  sonos.Media{URI: "x-rincon-queue:RINCON_000E58C3A8B801400#0"},
+		Media:  sonos.Media{URI: "x-rincon-queue:RINCON_000000000000001400#0"},
 		Volume: 42,
 		Muted:  true,
 		Position: sonos.Position{
@@ -136,34 +152,34 @@ func TestApplyMapsPlayerOntoAttributes(t *testing.T) {
 	if got := d.dev.Online.LastSeen.Get(); !got.Equal(seen) {
 		t.Errorf("last seen = %v, want %v", got, seen)
 	}
-	if got := d.state.Get(); got != statePlaying {
+	if got := d.playback.State.Get(); got != statePlaying {
 		t.Errorf("state = %q, want %q", got, statePlaying)
 	}
-	if got := d.nowPlaying.Get(); got != "Test Artist - Test Track" {
+	if got := d.playback.NowPlaying.Get(); got != "Test Artist - Test Track" {
 		t.Errorf("now_playing = %q", got)
 	}
-	if got := d.title.Get(); got != "Test Track" {
+	if got := d.playback.Title.Get(); got != "Test Track" {
 		t.Errorf("title = %q", got)
 	}
-	if got := d.artist.Get(); got != "Test Artist" {
+	if got := d.playback.Artist.Get(); got != "Test Artist" {
 		t.Errorf("artist = %q", got)
 	}
-	if got := d.album.Get(); got != "Test Album" {
+	if got := d.playback.Album.Get(); got != "Test Album" {
 		t.Errorf("album = %q", got)
 	}
-	if got := d.elapsed.Get(); got != 30*time.Second {
+	if got := d.playback.Elapsed.Get(); got != 30*time.Second {
 		t.Errorf("elapsed = %v", got)
 	}
-	if got := d.duration.Get(); got != 3*time.Minute {
+	if got := d.playback.Duration.Get(); got != 3*time.Minute {
 		t.Errorf("duration = %v", got)
 	}
-	if got := d.volumeLevel.Get(); got != 42 {
+	if got := d.volume.Level.Get(); got != 42 {
 		t.Errorf("volume level = %d", got)
 	}
-	if !d.volumeMuted.Get() {
+	if !d.volume.Muted.Get() {
 		t.Error("muted should be true")
 	}
-	if got := d.source.Value.Get(); got != string(sonos.SourceQueue) {
+	if got := d.sourceValue.Get(); got != string(sonos.SourceQueue) {
 		t.Errorf("source = %q, want %q", got, sonos.SourceQueue)
 	}
 	if got := d.dev.Info.FirmwareVersion.Get(); got != "81.2-2" {
@@ -183,10 +199,10 @@ func TestApplyPublishesZeroPositionWhenNeverTimed(t *testing.T) {
 		ID:       exampleKnownDevice.ID,
 		Position: sonos.Position{Timed: false, Elapsed: time.Minute, Duration: time.Hour},
 	})
-	if got := d.elapsed.Get(); got != 0 {
+	if got := d.playback.Elapsed.Get(); got != 0 {
 		t.Errorf("elapsed = %v, want 0 when Position.Timed is false", got)
 	}
-	if got := d.duration.Get(); got != 0 {
+	if got := d.playback.Duration.Get(); got != 0 {
 		t.Errorf("duration = %v, want 0 when Position.Timed is false", got)
 	}
 }
@@ -202,15 +218,15 @@ func TestApplyClearsPositionWhenTimedGoesFalse(t *testing.T) {
 		ID:       exampleKnownDevice.ID,
 		Position: sonos.Position{Timed: true, Elapsed: time.Minute, Duration: time.Hour},
 	})
-	if d.elapsed.Get() != time.Minute || d.duration.Get() != time.Hour {
+	if d.playback.Elapsed.Get() != time.Minute || d.playback.Duration.Get() != time.Hour {
 		t.Fatalf("setup: elapsed/duration not applied")
 	}
 
 	d.Apply(household.Player{ID: exampleKnownDevice.ID, Position: sonos.Position{Timed: false}})
-	if got := d.elapsed.Get(); got != 0 {
+	if got := d.playback.Elapsed.Get(); got != 0 {
 		t.Errorf("elapsed = %v, want cleared to zero once Timed goes false", got)
 	}
-	if got := d.duration.Get(); got != 0 {
+	if got := d.playback.Duration.Get(); got != 0 {
 		t.Errorf("duration = %v, want cleared to zero once Timed goes false", got)
 	}
 }
@@ -228,7 +244,7 @@ func TestApplyClearsStaleTrackMetadataOnChange(t *testing.T) {
 			AlbumArtURI: "http://192.0.2.10:1400/getaa?item=old",
 		},
 	})
-	if d.title.Get() != "Old Title" || d.artist.Get() != "Old Artist" || d.album.Get() != "Old Album" {
+	if d.playback.Title.Get() != "Old Title" || d.playback.Artist.Get() != "Old Artist" || d.playback.Album.Get() != "Old Album" {
 		t.Fatalf("setup: track metadata not applied")
 	}
 	d.mu.Lock()
@@ -240,13 +256,13 @@ func TestApplyClearsStaleTrackMetadataOnChange(t *testing.T) {
 
 	// A line-in carries no track metadata at all.
 	d.Apply(household.Player{ID: exampleKnownDevice.ID})
-	if got := d.title.Get(); got != "" {
+	if got := d.playback.Title.Get(); got != "" {
 		t.Errorf("title = %q, want cleared", got)
 	}
-	if got := d.artist.Get(); got != "" {
+	if got := d.playback.Artist.Get(); got != "" {
 		t.Errorf("artist = %q, want cleared", got)
 	}
-	if got := d.album.Get(); got != "" {
+	if got := d.playback.Album.Get(); got != "" {
 		t.Errorf("album = %q, want cleared", got)
 	}
 	d.mu.Lock()
@@ -266,13 +282,13 @@ func TestApplyClearsFieldsMissingFromNewTrack(t *testing.T) {
 	}})
 
 	d.Apply(household.Player{ID: exampleKnownDevice.ID, Track: &sonos.TrackMetadata{Title: "New Title"}})
-	if got := d.title.Get(); got != "New Title" {
+	if got := d.playback.Title.Get(); got != "New Title" {
 		t.Errorf("title = %q, want %q", got, "New Title")
 	}
-	if got := d.artist.Get(); got != "" {
+	if got := d.playback.Artist.Get(); got != "" {
 		t.Errorf("artist = %q, want cleared - the new track carries none", got)
 	}
-	if got := d.album.Get(); got != "" {
+	if got := d.playback.Album.Get(); got != "" {
 		t.Errorf("album = %q, want cleared - the new track carries none", got)
 	}
 }
@@ -473,21 +489,31 @@ func TestApplyBatteryOnlyWhenPresent(t *testing.T) {
 	if got := d.battery.Level.Get(); got != 87 {
 		t.Errorf("battery level = %d, want 87", got)
 	}
-	if !d.charging.Get() {
+	if !d.battery.Charging.Get() {
 		t.Error("charging should be true")
 	}
 }
 
-// applyLibrary must publish both lists' titles as options, and drop a
-// duplicate title rather than offer it twice - the same rule groupOptions
-// applies to a room name two players happen to share.
-func TestApplyLibrarySetsOptionsAndDedups(t *testing.T) {
+// sourceNames is the names in the device's media_sources list, in order.
+func sourceNames(d *Device) []string {
+	var names []string
+	for _, s := range d.sources.SourcesItems() {
+		names = append(names, s.Name)
+	}
+	return names
+}
+
+// applyLibrary must publish favourites then playlists as one list keyed by
+// the ContentDirectory object ID. Two favourites sharing a title are both
+// kept now, since the id tells them apart; only a repeated id is dropped.
+func TestApplyLibraryPublishesSources(t *testing.T) {
 	d := newTestDevice(t, exampleKnownDevice)
 
 	d.applyLibrary(
 		[]sonos.Item{
 			{ID: "FV:2/0", Title: "Kitchen Radio", URI: "x-sonosapi-stream:s1"},
 			{ID: "FV:2/1", Title: "Kitchen Radio", URI: "x-sonosapi-stream:s2"},
+			{ID: "FV:2/1", Title: "Repeated Id", URI: "x-sonosapi-stream:s2"},
 			{ID: "FV:2/2", Title: "Rock & Roll", URI: "x-sonosapi-stream:s3"},
 		},
 		[]sonos.Item{
@@ -495,22 +521,247 @@ func TestApplyLibrarySetsOptionsAndDedups(t *testing.T) {
 		},
 	)
 
-	gotFavourites := d.favouritesPlay.Pb().GetEnum().GetOptions()
-	wantFavourites := []string{"Kitchen Radio", "Rock & Roll"}
-	if !slices.Equal(gotFavourites, wantFavourites) {
-		t.Errorf("favourites options = %v, want %v (duplicate title dropped)", gotFavourites, wantFavourites)
+	var ids []string
+	for _, s := range d.sources.SourcesItems() {
+		ids = append(ids, s.ID)
+	}
+	if want := []string{"FV:2/0", "FV:2/1", "FV:2/2", "SQ:1"}; !slices.Equal(ids, want) {
+		t.Errorf("source ids = %v, want %v", ids, want)
+	}
+	want := []string{"Kitchen Radio", "Kitchen Radio", "Rock & Roll", "Dinner Party"}
+	if got := sourceNames(d); !slices.Equal(got, want) {
+		t.Errorf("source names = %v, want %v", got, want)
+	}
+}
+
+// The device is one endpoint "1" of player services plus the root's
+// device-wide ones, with the schema's service types and features.
+func TestDeviceShape(t *testing.T) {
+	d := newTestDevice(t, exampleKnownDevice)
+
+	eps := d.dev.Endpoints()
+	var ids []string
+	for _, ep := range eps {
+		ids = append(ids, ep.ID())
+	}
+	if !slices.Equal(ids, []string{"0", "1"}) {
+		t.Fatalf("endpoints = %v, want [0 1]", ids)
 	}
 
-	gotPlaylists := d.playlistsPlay.Pb().GetEnum().GetOptions()
-	wantPlaylists := []string{"Dinner Party"}
-	if !slices.Equal(gotPlaylists, wantPlaylists) {
-		t.Errorf("playlists options = %v, want %v", gotPlaylists, wantPlaylists)
+	type svc struct {
+		id  string
+		typ clientsapi.Service_ServiceType
+	}
+	wantSvcs := map[string][]svc{
+		"0": {{"info", clientsapi.Service_INFO}, {"online", clientsapi.Service_ONLINE}},
+		"1": {
+			{"media_playback", clientsapi.Service_MEDIA_PLAYBACK},
+			{"volume", clientsapi.Service_VOLUME},
+			{"media_sources", clientsapi.Service_MEDIA_SOURCES},
+			{"source", clientsapi.Service_GENERIC},
+			{"group", clientsapi.Service_MODE},
+		},
+	}
+	for _, ep := range eps {
+		for _, want := range wantSvcs[ep.ID()] {
+			s := ep.Service(want.id)
+			if s == nil {
+				t.Errorf("endpoint %s: no service %q", ep.ID(), want.id)
+				continue
+			}
+			if s.Typ() != want.typ {
+				t.Errorf("endpoint %s service %q: type %v, want %v", ep.ID(), want.id, s.Typ(), want.typ)
+			}
+		}
 	}
 
-	// The first of a duplicate title is kept, not the last - the same as
-	// itemsByTitle's own rule.
-	favourite, ok := d.favouritesByTitle["Kitchen Radio"]
-	if !ok || favourite.ID != "FV:2/0" {
-		t.Errorf("favouritesByTitle[Kitchen Radio] = %+v, ok=%v, want the first match FV:2/0", favourite, ok)
+	if !d.volume.HasFeature(services.VolumeFeatureGroup) {
+		t.Error("volume should carry the group feature")
 	}
+	if d.volume.GroupLevel == nil || d.volume.GroupMuted == nil {
+		t.Error("group_level and group_muted should exist")
+	}
+
+	// Commands the schema defines must all be declared.
+	for _, tc := range []struct {
+		srv      services.Service
+		commands []string
+	}{
+		{d.playback, []string{"play", "pause", "stop", "next", "previous"}},
+		{d.volume, []string{"step"}},
+		{d.sources, []string{"play"}},
+	} {
+		g := tc.srv.(interface {
+			CommandSpec(string) *clientsapi.CommandSpec
+		})
+		for _, c := range tc.commands {
+			if g.CommandSpec(c) == nil {
+				t.Errorf("service %s: command %q missing", tc.srv.ID(), c)
+			}
+		}
+	}
+
+	// Perms: level, muted, group_* and name are writable, the rest is not.
+	if got := d.volume.Level.Perms(); got != clientsapi.Permissions_PERM_READWRITE {
+		t.Errorf("level perms = %v", got)
+	}
+	if got := d.volume.GroupLevel.Perms(); got != clientsapi.Permissions_PERM_READWRITE {
+		t.Errorf("group_level perms = %v", got)
+	}
+	if got := d.playback.State.Perms(); got != clientsapi.Permissions_PERM_READONLY {
+		t.Errorf("state perms = %v, want read-only", got)
+	}
+	if got := d.sourceValue.Perms(); got != clientsapi.Permissions_PERM_READONLY {
+		t.Errorf("source perms = %v, want read-only", got)
+	}
+	if got := d.dev.Info.Name.Perms(); got != clientsapi.Permissions_PERM_READWRITE {
+		t.Errorf("name perms = %v, want rename enabled", got)
+	}
+	if got := d.playback.State.Options(); !slices.Equal(got, []string{statePlaying, statePaused, stateStopped, stateTransitioning}) {
+		t.Errorf("state options = %v", got)
+	}
+}
+
+func TestDeviceShapeBatteryOnRoot(t *testing.T) {
+	k := exampleKnownDevice
+	k.HasBattery = true
+	d := newTestDevice(t, k)
+
+	s := d.dev.Root().Service("battery")
+	if s == nil || s.Typ() != clientsapi.Service_BATTERY {
+		t.Fatalf("root battery service = %v", s)
+	}
+	if d.dev.Endpoint(playerEndpointID).Service("battery") != nil {
+		t.Error("battery should not be on the player endpoint")
+	}
+	if d.battery.Charging == nil {
+		t.Error("battery should carry charging")
+	}
+}
+
+// Old v1 ids must be gone, not merely shadowed.
+func TestDeviceHasNoV1Services(t *testing.T) {
+	d := newTestDevice(t, exampleKnownDevice)
+	for _, ep := range d.dev.Endpoints() {
+		for _, id := range []string{"playback", "favourites", "playlists"} {
+			if ep.Service(id) != nil {
+				t.Errorf("endpoint %s still has v1 service %q", ep.ID(), id)
+			}
+		}
+	}
+}
+
+// The art attribute is served through the image request path, from the URL
+// of whatever is playing now.
+func TestArtServedOnImageRequest(t *testing.T) {
+	art := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("fake-image-bytes"))
+	}))
+	t.Cleanup(art.Close)
+
+	d := newTestDevice(t, exampleKnownDevice)
+	d.Apply(household.Player{
+		ID:    exampleKnownDevice.ID,
+		Track: &sonos.TrackMetadata{Title: "Test Track", AlbumArtURI: art.URL + "/getaa"},
+	})
+
+	req := &clientsapi.ImageRequest{EndpointId: playerEndpointID, ServiceId: "media_playback", AttributeId: "art"}
+	got, err := d.dev.HandleImage(req, nil)
+	if err != nil {
+		t.Fatalf("HandleImage: %v", err)
+	}
+	if string(got) != "fake-image-bytes" {
+		t.Errorf("image = %q", got)
+	}
+
+	// No track: nothing to serve.
+	d.Apply(household.Player{ID: exampleKnownDevice.ID})
+	if _, err := d.dev.HandleImage(req, nil); err == nil {
+		t.Error("want an error once there is no art URL")
+	}
+}
+
+// A player in a group of one mirrors its own level and mute as the group's.
+func TestGroupVolumeMirrorsOwnWhenStandalone(t *testing.T) {
+	d := newTestDevice(t, exampleKnownDevice)
+	d.Apply(household.Player{ID: exampleKnownDevice.ID, Volume: 35, Muted: true})
+
+	if got := d.volume.GroupLevel.Get(); got != 35 {
+		t.Errorf("group_level = %d, want own level 35", got)
+	}
+	if !d.volume.GroupMuted.Get() {
+		t.Error("group_muted should mirror own mute")
+	}
+
+	d.applyGrouping(context.Background(), []string{standalone}, standalone, false)
+	d.Apply(household.Player{ID: exampleKnownDevice.ID, Volume: 36})
+	if got := d.volume.GroupLevel.Get(); got != 36 {
+		t.Errorf("group_level = %d, want it to follow own level 36", got)
+	}
+}
+
+// A member of a group reads the group's volume from its coordinator, not
+// from itself, and own level stays its own.
+func TestGroupVolumeReadFromCoordinatorWhenGrouped(t *testing.T) {
+	coordinator := newGroupVolumeStub(t, 60, true)
+	d := NewDevice(exampleKnownDevice, func(string) (*sonos.Client, string, error) {
+		return sonos.New(coordinator.address()), testCoordinatorRINCON, nil
+	}, noRoom, nil)
+	d.log = testLog()
+	t.Cleanup(d.Bridged().Close)
+
+	d.Apply(household.Player{ID: exampleKnownDevice.ID, Volume: 20})
+	d.applyGrouping(context.Background(), []string{standalone, "Study"}, "Study", true)
+
+	if got := d.volume.GroupLevel.Get(); got != 60 {
+		t.Errorf("group_level = %d, want the coordinator's 60", got)
+	}
+	if !d.volume.GroupMuted.Get() {
+		t.Error("group_muted should be the coordinator's true")
+	}
+	if got := d.volume.Level.Get(); got != 20 {
+		t.Errorf("level = %d, want own 20", got)
+	}
+	if got := d.group.Value.Get(); got != "Study" {
+		t.Errorf("group = %q", got)
+	}
+
+	// Own level changes no longer touch the group attributes.
+	d.Apply(household.Player{ID: exampleKnownDevice.ID, Volume: 25})
+	if got := d.volume.GroupLevel.Get(); got != 60 {
+		t.Errorf("group_level = %d after own change, want 60", got)
+	}
+
+	// Leaving the group goes back to mirroring.
+	d.applyGrouping(context.Background(), []string{standalone}, standalone, false)
+	if got := d.volume.GroupLevel.Get(); got != 25 {
+		t.Errorf("group_level = %d after ungroup, want own 25", got)
+	}
+}
+
+// newGroupVolumeStub answers GetGroupVolume and GetGroupMute like a
+// coordinator would.
+func newGroupVolumeStub(t *testing.T, level int, muted bool) *stubSOAP {
+	t.Helper()
+	s := &stubSOAP{}
+	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, action, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPACTION"), `"`), "#")
+		body := ""
+		switch action {
+		case "GetGroupVolume":
+			body = fmt.Sprintf("<CurrentVolume>%d</CurrentVolume>", level)
+		case "GetGroupMute":
+			m := 0
+			if muted {
+				m = 1
+			}
+			body = fmt.Sprintf("<CurrentMute>%d</CurrentMute>", m)
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		fmt.Fprintf(w, `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">`+
+			`<s:Body><u:%sResponse xmlns:u="urn:schemas-upnp-org:service:GroupRenderingControl:1">%s</u:%sResponse></s:Body></s:Envelope>`,
+			action, body, action)
+	}))
+	t.Cleanup(s.srv.Close)
+	return s
 }

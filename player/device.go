@@ -1,10 +1,21 @@
 // Package player models a Sonos player as a woodhouse device.
 //
-// Grouping is an enum attribute on each player device, not a device of its
+// Grouping is a mode service on each player device, not a device of its
 // own - see PLAN.md's Phase 4 notes. A woodhouse device can never be removed
 // once added (see woodhouse-bravia's tv/manager.go), so minting a device for
 // every live group would leave a trail of dead devices behind every regroup.
 // Device layout is 1:1 with visible players instead.
+//
+// Schema v2 shape of one device:
+//
+//	endpoint "0" (root)  info (rename enabled), online, battery (portables only)
+//	endpoint "1"         media_playback, volume (feature group), media_sources,
+//	                     mode "group", generic "source"
+//
+// A player is one logical unit - one transport, one volume, one queue - so
+// everything it plays and controls lives on the single endpoint "1".
+// Nothing here has a reason for a second endpoint: a stereo pair or a bonded
+// surround set is already presented by Sonos as one visible player.
 package player
 
 import (
@@ -18,27 +29,31 @@ import (
 	"time"
 
 	"github.com/jimjibone/log"
-	"github.com/jimjibone/wh/v1/bridges"
-	"github.com/jimjibone/wh/v1/bridges/attributes"
-	"github.com/jimjibone/wh/v1/bridges/services"
-	clientsapi "github.com/jimjibone/woodhouse-api/go/v1/clients"
+	"github.com/jimjibone/wh/v2/bridges"
+	"github.com/jimjibone/wh/v2/bridges/attributes"
+	"github.com/jimjibone/wh/v2/bridges/services"
+	"github.com/jimjibone/wh/v2/types"
+	clientsapi "github.com/jimjibone/woodhouse-api/go/v2/clients"
 	"github.com/jimjibone/woodhouse-sonos/household"
 	"github.com/jimjibone/woodhouse-sonos/sonos"
 )
 
 const (
-	// albumArtTimeout bounds the on-demand fetch behind the album_art
-	// attribute. It is pulled lazily, on request, rather than pushed on every
-	// track change - the whole point of an image attribute over a URL one.
+	// albumArtTimeout bounds the on-demand fetch behind the art attribute.
+	// It is pulled lazily, on request, rather than pushed on every track
+	// change - the whole point of an image attribute over a URL one.
 	albumArtTimeout = 5 * time.Second
 	// maxAlbumArt bounds the fetch. Sonos serves art scaled well under this;
 	// anything bigger is not art this bridge should be relaying.
 	maxAlbumArt = 4 << 20
+
+	// playerEndpointID holds the player's own services. The root endpoint
+	// "0" keeps the device-wide ones.
+	playerEndpointID = "1"
 )
 
-// Playback states published on the "state" attribute. These are woodhouse's
-// own vocabulary, not sonos.TransportState's UPnP spellings - PAUSED_PLAYBACK
-// reads oddly next to "play" and "stop" in a picker.
+// Playback states published on media_playback's "state" attribute. They are
+// the schema's own vocabulary, not sonos.TransportState's UPnP spellings.
 const (
 	statePlaying       = "playing"
 	statePaused        = "paused"
@@ -83,49 +98,41 @@ type Device struct {
 	mu      sync.Mutex
 	address string // this player's own control address
 	artURL  string // last known absolute album art URL, fetched on request
+	grouped bool   // in a group of more than one visible player
+	// sourcesByID maps a media_sources id back to the Item it came from,
+	// guarded by mu since Manager.refreshLibrary replaces it from its own
+	// goroutine. Nil until the first applyLibrary.
+	sourcesByID map[string]sonos.Item
 
-	playback   *services.Generic
-	state      *attributes.Enum
-	nowPlaying *attributes.Text
-	title      *attributes.Text
-	artist     *attributes.Text
-	album      *attributes.Text
-	elapsed    *attributes.Duration
-	duration   *attributes.Duration
-	albumArt   *attributes.Image
+	playback *services.MediaPlayback
+	volume   *services.Volume
+	sources  *services.MediaSources
 
-	volume      *services.Generic
-	volumeLevel *attributes.Int
-	volumeMuted *attributes.Bool
-	groupLevel  *attributes.Int
-	groupMuted  *attributes.Bool
+	// source is what the player is playing from (queue, radio, line-in...).
+	// There is no v2 service for it, so it stays a generic with one
+	// read-only enum attribute.
+	source      *services.Generic
+	sourceValue *attributes.Enum
 
-	source *services.Enum
-	group  *services.Enum
+	group *services.Mode
 
-	favourites     *services.Generic
-	favouritesPlay *attributes.Enum
-	playlists      *services.Generic
-	playlistsPlay  *attributes.Enum
-	// byTitle map title back to the Item it came from, guarded by mu since
-	// Manager.refreshLibrary replaces them from its own goroutine. Nil until
-	// the first applyLibrary, the same as any Optional attribute that has
-	// nothing to say yet.
-	favouritesByTitle map[string]sonos.Item
-	playlistsByTitle  map[string]sonos.Item
-
-	battery  *services.Battery
-	charging *attributes.Bool
+	battery *services.Battery // portables only; nil otherwise
 }
 
 // DeviceID derives a stable woodhouse ID from a player's RINCON, e.g.
-// "RINCON_000E58C3A8B801400" becomes "sonos000e58c3a8b801400".
+// "RINCON_000000000000001400" becomes "sonos000000000000001400".
 //
 // The RINCON is the identity to key on: it survives a rename in the app and
 // an address change from DHCP, which is exactly what woodhouse needs a
-// device ID to do.
+// device ID to do. The "RINCON_" prefix is dropped first - passing it to
+// bridges.DeviceID as is would keep the word "rincon" in the result and
+// change every existing ID. An unusable RINCON gives "".
 func DeviceID(rincon string) string {
-	return "sonos" + strings.ToLower(strings.TrimPrefix(rincon, "RINCON_"))
+	id, err := bridges.DeviceID("sonos", strings.TrimPrefix(rincon, "RINCON_"))
+	if err != nil {
+		return ""
+	}
+	return id
 }
 
 // NewDevice builds the woodhouse device for a player.
@@ -151,10 +158,9 @@ func NewDevice(k Known, coordinatorFor coordinatorResolver, roomClient roomResol
 	d.describe(k)
 	d.addPlayback()
 	d.addVolume()
+	d.addSources()
 	d.addSource()
 	d.addGroup()
-	d.addFavourites()
-	d.addPlaylists()
 	if k.HasBattery {
 		d.addBattery()
 	}
@@ -189,81 +195,61 @@ func (d *Device) describe(k Known) {
 		d.dev.Info.FirmwareVersion.Set(k.SoftwareVersion)
 	}
 	if k.Address != "" {
-		d.dev.Info.WebUrl.Set("http://" + k.Address + "/")
+		d.dev.Info.WebURL.Set("http://" + k.Address + "/")
 	}
 	d.dev.Info.EnableRename(d.rename)
 }
 
+// run is the common wrapper for every user-initiated action on this device:
+// an offline player refuses up front rather than timing out against an
+// address nothing answers on, and everything else gets sonos's fault
+// translated into something a user can act on.
+func (d *Device) run(what string, fn func(ctx context.Context) error) error {
+	if !d.dev.Online.Online.Get() {
+		return fmt.Errorf("%s is offline", d.dev.Info.Name.Get())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
+	defer cancel()
+
+	err := fn(ctx)
+	if err != nil {
+		d.log.Warnf("%s failed: %s", what, err)
+	}
+	return describeActionError(err)
+}
+
+// coordinatorClient is the coordinator of this player's group - never the
+// player itself unless it coordinates, since a member would accept a
+// transport call and do nothing.
+func (d *Device) coordinatorClient() (*sonos.Client, error) {
+	client, _, err := d.coordinatorFor(d.rincon)
+	return client, err
+}
+
 func (d *Device) addPlayback() {
-	d.playback = services.NewGeneric("playback")
+	d.playback = services.NewMediaPlayback("")
 	d.playback.SetAlias("Playback")
 
-	d.state = attributes.NewEnum("state", clientsapi.Permissions_PERM_READWRITE, attributes.Required)
-	d.nowPlaying = attributes.NewText("now_playing", clientsapi.Permissions_PERM_READONLY, attributes.Required)
-	d.title = attributes.NewText("title", clientsapi.Permissions_PERM_READONLY, attributes.Optional)
-	d.artist = attributes.NewText("artist", clientsapi.Permissions_PERM_READONLY, attributes.Optional)
-	d.album = attributes.NewText("album", clientsapi.Permissions_PERM_READONLY, attributes.Optional)
-	d.elapsed = attributes.NewDuration("elapsed", clientsapi.Permissions_PERM_READONLY, attributes.Optional, 0, 0, 0)
-	d.duration = attributes.NewDuration("duration", clientsapi.Permissions_PERM_READONLY, attributes.Optional, 0, 0, 0)
-	next := attributes.NewBool("next", clientsapi.Permissions_PERM_WRITEONLY, attributes.Required)
-	previous := attributes.NewBool("previous", clientsapi.Permissions_PERM_WRITEONLY, attributes.Required)
-	d.albumArt = attributes.NewImage("album_art")
+	d.playback.OnPlay(func() error { return d.transport("play", (*sonos.Client).Play) })
+	d.playback.OnPause(func() error { return d.transport("pause", (*sonos.Client).Pause) })
+	d.playback.OnStop(func() error { return d.transport("stop", (*sonos.Client).Stop) })
+	d.playback.OnNext(func() error { return d.transport("next", (*sonos.Client).Next) })
+	d.playback.OnPrevious(func() error { return d.transport("previous", (*sonos.Client).Previous) })
+	d.playback.Art.OnImageRequest(d.fetchAlbumArt)
 
-	d.playback.AddAttribute(d.state, d.nowPlaying, d.title, d.artist, d.album,
-		d.elapsed, d.duration, next, previous, d.albumArt)
-	d.playback.OnAction(d.actionHandler(actionRouter{
-		"state": func(ctx context.Context, val *clientsapi.Value) error {
-			return d.setState(ctx, val.GetEnum().GetValue())
-		},
-		"next": func(ctx context.Context, _ *clientsapi.Value) error {
-			return d.skip(ctx, true)
-		},
-		"previous": func(ctx context.Context, _ *clientsapi.Value) error {
-			return d.skip(ctx, false)
-		},
-	}))
-	d.dev.AddService(d.playback)
-
-	// Fixed options, set only now that AddService has wired the attribute's
-	// pusher - calling SetOptions any earlier panics against a nil push func,
-	// the same ordering woodhouse-bravia's addChannel relies on.
-	d.state.SetOptions([]string{statePlaying, statePaused, stateStopped, stateTransitioning})
-	d.albumArt.OnImageRequest(d.fetchAlbumArt)
+	d.dev.Endpoint(playerEndpointID).AddService(d.playback)
 }
 
-// setState maps a "state" write onto the coordinator's transport. Writing
-// "transitioning" is refused: it is something a player answers with, not
-// something a caller can ask it to become.
-func (d *Device) setState(ctx context.Context, value string) error {
-	client, _, err := d.coordinatorFor(d.rincon)
-	if err != nil {
-		return err
-	}
-	switch value {
-	case statePlaying:
-		return client.Play(ctx)
-	case statePaused:
-		return client.Pause(ctx)
-	case stateStopped:
-		return client.Stop(ctx)
-	case stateTransitioning:
-		return fmt.Errorf("%q cannot be set directly - it is reported, not requested", stateTransitioning)
-	default:
-		return fmt.Errorf("unknown playback state %q", value)
-	}
-}
-
-// skip sends Next or Previous to the coordinator - never the player itself,
-// which would accept the call and do nothing.
-func (d *Device) skip(ctx context.Context, forward bool) error {
-	client, _, err := d.coordinatorFor(d.rincon)
-	if err != nil {
-		return err
-	}
-	if forward {
-		return client.Next(ctx)
-	}
-	return client.Previous(ctx)
+// transport sends one transport call to the coordinator - never the player
+// itself, which would accept the call and do nothing.
+func (d *Device) transport(what string, call func(*sonos.Client, context.Context) error) error {
+	return d.run(what, func(ctx context.Context) error {
+		client, err := d.coordinatorClient()
+		if err != nil {
+			return err
+		}
+		return call(client, ctx)
+	})
 }
 
 // fetchAlbumArt pulls the art for whatever is currently playing, the moment
@@ -298,44 +284,66 @@ func (d *Device) fetchAlbumArt() ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, maxAlbumArt))
 }
 
+// addVolume declares the volume service with the group feature on every
+// player, since a player can be grouped at any time and a feature cannot be
+// added later.
+//
+// Group volume design:
+//   - level and muted are always this player's own, and go to its own
+//     address, grouped or not.
+//   - group_level and group_muted are the whole group's, and every member of
+//     a multi-member group shows the same values: they are read from, and
+//     written to, the group's coordinator (GroupRenderingControl answers
+//     only there), whichever member the user is looking at.
+//   - A player in a group of one has no group other than itself, so
+//     group_level and group_muted mirror its own level and muted. This also
+//     means they never go stale when a group dissolves, which matters since
+//     an Optional attribute that has appeared can never be hidden again.
+//   - step(delta) moves this player's own level, not the group's.
 func (d *Device) addVolume() {
-	d.volume = services.NewGeneric("volume")
+	d.volume = services.NewVolume("", services.VolumeFeatureGroup)
 	d.volume.SetAlias("Volume")
 
-	d.volumeLevel = attributes.NewInt("level", clientsapi.Permissions_PERM_READWRITE,
-		attributes.Required, 0, 100, 1, clientsapi.Unit_UNIT_UNDEFINED)
-	d.volumeMuted = attributes.NewBool("muted", clientsapi.Permissions_PERM_READWRITE, attributes.Required)
-	// group_level and group_muted only ever get a value on the coordinator of
-	// a group with more than one visible member - see applyGrouping - so they
-	// are Optional and simply never appear on a standalone player or a member.
-	d.groupLevel = attributes.NewInt("group_level", clientsapi.Permissions_PERM_READWRITE,
-		attributes.Optional, 0, 100, 1, clientsapi.Unit_UNIT_UNDEFINED)
-	d.groupMuted = attributes.NewBool("group_muted", clientsapi.Permissions_PERM_READWRITE, attributes.Optional)
+	d.volume.Level.OnWrite(func(v int64) error {
+		return d.run("set volume", func(ctx context.Context) error {
+			return d.ownClient().SetVolume(ctx, int(v))
+		})
+	})
+	d.volume.Muted.OnWrite(func(v bool) error {
+		return d.run("set mute", func(ctx context.Context) error {
+			return d.ownClient().SetMute(ctx, v)
+		})
+	})
+	d.volume.OnStep(func(p types.VolumeStepParams) error {
+		return d.run("step volume", func(ctx context.Context) error {
+			level, err := d.ownClient().SetRelativeVolume(ctx, int(p.Delta))
+			if err != nil {
+				return err
+			}
+			d.volume.Level.Set(int64(level))
+			return nil
+		})
+	})
+	d.volume.GroupLevel.OnWrite(func(v int64) error {
+		return d.run("set group volume", func(ctx context.Context) error {
+			client, err := d.coordinatorClient()
+			if err != nil {
+				return err
+			}
+			return client.SetGroupVolume(ctx, int(v))
+		})
+	})
+	d.volume.GroupMuted.OnWrite(func(v bool) error {
+		return d.run("set group mute", func(ctx context.Context) error {
+			client, err := d.coordinatorClient()
+			if err != nil {
+				return err
+			}
+			return client.SetGroupMute(ctx, v)
+		})
+	})
 
-	d.volume.AddAttribute(d.volumeLevel, d.volumeMuted, d.groupLevel, d.groupMuted)
-	d.volume.OnAction(d.actionHandler(actionRouter{
-		"level": func(ctx context.Context, val *clientsapi.Value) error {
-			return d.ownClient().SetVolume(ctx, int(val.GetInt().GetValue()))
-		},
-		"muted": func(ctx context.Context, val *clientsapi.Value) error {
-			return d.ownClient().SetMute(ctx, val.GetBool().GetValue())
-		},
-		"group_level": func(ctx context.Context, val *clientsapi.Value) error {
-			client, _, err := d.coordinatorFor(d.rincon)
-			if err != nil {
-				return err
-			}
-			return client.SetGroupVolume(ctx, int(val.GetInt().GetValue()))
-		},
-		"group_muted": func(ctx context.Context, val *clientsapi.Value) error {
-			client, _, err := d.coordinatorFor(d.rincon)
-			if err != nil {
-				return err
-			}
-			return client.SetGroupMute(ctx, val.GetBool().GetValue())
-		},
-	}))
-	d.dev.AddService(d.volume)
+	d.dev.Endpoint(playerEndpointID).AddService(d.volume)
 }
 
 // ownClient is this player's own address - level and mute are per-player and
@@ -372,37 +380,34 @@ func (d *Device) rename(name string) error {
 	return nil
 }
 
+// addSource declares what the player is playing from. media_playback has no
+// attribute for it and nothing else in the catalogue fits, so it is a
+// generic service holding one read-only enum.
 func (d *Device) addSource() {
-	d.source = services.NewEnum("source")
+	d.source = services.NewGeneric("source")
 	d.source.SetAlias("Source")
-	// attributes.Enum has no SetPerms, unlike attributes.Text (which
-	// services.Info.EnableRename uses for exactly this purpose), so read-only
-	// is enforced here in the action handler rather than in the published
-	// schema - selecting a source is not implementable over this API.
-	d.source.OnAction(func(*clientsapi.ActionRequest, func(*clientsapi.ActionResponse)) error {
-		return errors.New("source cannot be changed from woodhouse")
-	})
-	d.dev.AddService(d.source)
-
-	d.source.Value.SetOptions([]string{
+	d.sourceValue = attributes.NewEnum("value", clientsapi.Permissions_PERM_READONLY, attributes.Required,
 		string(sonos.SourceQueue), string(sonos.SourceRadio), string(sonos.SourceLineIn),
 		string(sonos.SourceTV), string(sonos.SourceGrouped), string(sonos.SourceAirPlay),
 		string(sonos.SourceEmpty), string(sonos.SourceUnknown),
-	})
+	)
+	d.source.AddAttribute(d.sourceValue)
+	d.dev.Endpoint(playerEndpointID).AddService(d.source)
 }
 
+// addGroup declares the group picker: a mode service whose options are
+// "standalone" plus every other room.
 func (d *Device) addGroup() {
-	d.group = services.NewEnum("group")
+	d.group = services.NewMode("group")
 	d.group.SetAlias("Group")
-	d.group.OnAction(d.actionHandler(actionRouter{
-		"value": func(ctx context.Context, val *clientsapi.Value) error {
-			return d.setGroup(ctx, val.GetEnum().GetValue())
-		},
-	}))
-	d.dev.AddService(d.group)
-
 	d.group.Value.SetOptions([]string{standalone})
 	d.group.Value.Set(standalone)
+	d.group.Value.OnWrite(func(target string) error {
+		return d.run("set group", func(ctx context.Context) error {
+			return d.setGroup(ctx, target)
+		})
+	})
+	d.dev.Endpoint(playerEndpointID).AddService(d.group)
 }
 
 // setGroup joins or leaves a group. Naming a member rather than a
@@ -430,140 +435,111 @@ func (d *Device) setGroup(ctx context.Context, target string) error {
 	return d.ownClient().JoinGroupOf(ctx, other)
 }
 
-// applyGrouping refreshes the "group" service: the rooms this player could
-// join, and who it is currently grouped with. Called by Manager on every
-// GroupingChanged and whenever a player is added or removed, since either can
-// change who else is available to join.
+// applyGrouping refreshes the "group" mode - the rooms this player could
+// join, and who it is currently grouped with - and the volume service's
+// group attributes. Called by Manager on every GroupingChanged and whenever a
+// player is added or removed, since either can change who else is available
+// to join.
 //
-// coordinates says whether this player is currently the coordinator of a
-// group with more than one visible member - the only case group_level and
-// group_muted are ever populated, since GroupRenderingControl answers for the
-// whole group and only the coordinator can act on it.
-func (d *Device) applyGrouping(ctx context.Context, options []string, value string, coordinates bool) {
+// grouped says whether this player is in a group with more than one visible
+// member, coordinator or not; see addVolume for what that does to
+// group_level and group_muted.
+func (d *Device) applyGrouping(ctx context.Context, options []string, value string, grouped bool) {
 	d.group.Value.SetOptions(options)
 	d.group.Value.Set(value)
 
-	if !coordinates {
+	d.mu.Lock()
+	d.grouped = grouped
+	d.mu.Unlock()
+
+	if !grouped {
+		d.mirrorGroupVolume()
 		return
 	}
-	client := d.ownClient()
+	client, err := d.coordinatorClient()
+	if err != nil {
+		d.log.Debugf("resolve coordinator for group volume: %s", err)
+		return
+	}
 	if level, err := client.GroupVolume(ctx); err == nil {
-		d.groupLevel.Set(int64(level))
+		d.volume.GroupLevel.Set(int64(level))
 	} else {
 		d.log.Debugf("read group volume: %s", err)
 	}
 	if muted, err := client.GroupMuted(ctx); err == nil {
-		d.groupMuted.Set(muted)
+		d.volume.GroupMuted.Set(muted)
 	} else {
 		d.log.Debugf("read group mute: %s", err)
 	}
 }
 
-func (d *Device) addFavourites() {
-	d.favourites = services.NewGeneric("favourites")
-	d.favourites.SetAlias("Favourites")
-	// Write-only: picking a favourite has no lasting value to read back - the
-	// web UI renders an enum as a searchable list, the same pattern
-	// woodhouse-bravia's "remote" service uses for a handset's key table.
-	d.favouritesPlay = attributes.NewEnum("play", clientsapi.Permissions_PERM_WRITEONLY, attributes.Required)
-	d.favourites.AddAttribute(d.favouritesPlay)
-	d.favourites.OnAction(d.actionHandler(actionRouter{
-		"play": func(ctx context.Context, val *clientsapi.Value) error {
-			return d.playFavourite(ctx, val.GetEnum().GetValue())
-		},
-	}))
-	d.dev.AddService(d.favourites)
+// mirrorGroupVolume publishes this player's own level and mute as its group
+// ones, for a player that is not grouped. Nothing is published for an
+// attribute the player has not reported yet.
+func (d *Device) mirrorGroupVolume() {
+	if d.volume.Level.IsSet() {
+		d.volume.GroupLevel.Set(d.volume.Level.Get())
+	}
+	if d.volume.Muted.IsSet() {
+		d.volume.GroupMuted.Set(d.volume.Muted.Get())
+	}
 }
 
-func (d *Device) addPlaylists() {
-	d.playlists = services.NewGeneric("playlists")
-	d.playlists.SetAlias("Playlists")
-	d.playlistsPlay = attributes.NewEnum("play", clientsapi.Permissions_PERM_WRITEONLY, attributes.Required)
-	d.playlists.AddAttribute(d.playlistsPlay)
-	d.playlists.OnAction(d.actionHandler(actionRouter{
-		"play": func(ctx context.Context, val *clientsapi.Value) error {
-			return d.playPlaylist(ctx, val.GetEnum().GetValue())
-		},
-	}))
-	d.dev.AddService(d.playlists)
+func (d *Device) addSources() {
+	d.sources = services.NewMediaSources("")
+	d.sources.SetAlias("Favourites and playlists")
+	d.sources.OnPlay(func(p types.MediaSourcesPlayParams) error {
+		return d.run("play source", func(ctx context.Context) error {
+			return d.playSource(ctx, p.ID)
+		})
+	})
+	d.dev.Endpoint(playerEndpointID).AddService(d.sources)
 }
 
-// applyLibrary refreshes the favourites and playlists pickers with what the
-// household currently has.
+// applyLibrary refreshes the media_sources list with what the household
+// currently has: favourites first, then playlists.
 //
 // Both lists are household-wide - FV:2 and SQ: answer the same for every
 // player - so Manager owns them and pushes the result to every device here,
-// rather than each device browsing ContentDirectory for itself. Duplicate
-// titles keep the first and drop the rest, the same rule groupOptions applies
-// to room names that collide.
+// rather than each device browsing ContentDirectory for itself. The id of a
+// source is the item's ContentDirectory object ID ("FV:2/N" for a
+// favourite, "SQ:N" for a playlist), so the two kinds cannot collide and
+// duplicate titles are no longer a problem. Those are positions in the
+// player's own lists: a source id is only as stable as the list, and play
+// against an id that has since gone is refused.
 func (d *Device) applyLibrary(favourites, playlists []sonos.Item) {
+	items := make([]types.MediaSourcesSourcesItem, 0, len(favourites)+len(playlists))
+	byID := make(map[string]sonos.Item, len(favourites)+len(playlists))
+	for _, list := range [][]sonos.Item{favourites, playlists} {
+		for _, item := range list {
+			if _, exists := byID[item.ID]; exists || item.ID == "" {
+				continue
+			}
+			byID[item.ID] = item
+			items = append(items, types.MediaSourcesSourcesItem{ID: item.ID, Name: item.Title})
+		}
+	}
+
 	d.mu.Lock()
-	d.favouritesByTitle = itemsByTitle(favourites)
-	d.playlistsByTitle = itemsByTitle(playlists)
+	d.sourcesByID = byID
 	d.mu.Unlock()
 
-	d.favouritesPlay.SetOptions(itemTitles(favourites))
-	d.playlistsPlay.SetOptions(itemTitles(playlists))
+	d.sources.SetSources(items)
 }
 
-// itemsByTitle indexes a list for playFavourite/playPlaylist to resolve a
-// picked title against, keeping the first of any duplicate.
-func itemsByTitle(items []sonos.Item) map[string]sonos.Item {
-	byTitle := make(map[string]sonos.Item, len(items))
-	for _, item := range items {
-		if _, exists := byTitle[item.Title]; exists {
-			continue
-		}
-		byTitle[item.Title] = item
-	}
-	return byTitle
-}
-
-// itemTitles is the option list for an enum built from items, in order, with
-// a duplicate title dropped rather than offered twice.
-func itemTitles(items []sonos.Item) []string {
-	seen := make(map[string]bool, len(items))
-	titles := make([]string, 0, len(items))
-	for _, item := range items {
-		if seen[item.Title] {
-			continue
-		}
-		seen[item.Title] = true
-		titles = append(titles, item.Title)
-	}
-	return titles
-}
-
-// playFavourite resolves title against the last favourites list applyLibrary
-// published and plays it. A title no longer in the list is refused with a
-// message that says so, rather than the generic "no attribute" a stale enum
-// value would otherwise produce.
-func (d *Device) playFavourite(ctx context.Context, title string) error {
+// playSource resolves id against the last list applyLibrary published and
+// plays it. An id no longer in the list is refused with a message that says
+// so.
+func (d *Device) playSource(ctx context.Context, id string) error {
 	d.mu.Lock()
-	item, ok := d.favouritesByTitle[title]
+	item, ok := d.sourcesByID[id]
 	d.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("%q is not a favourite woodhouse currently knows about", title)
+		return fmt.Errorf("%q is not a favourite or playlist woodhouse currently knows about", id)
 	}
-	return d.playLibraryItem(ctx, item)
-}
-
-// playPlaylist is playFavourite's counterpart for the playlists list.
-func (d *Device) playPlaylist(ctx context.Context, title string) error {
-	d.mu.Lock()
-	item, ok := d.playlistsByTitle[title]
-	d.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("%q is not a playlist woodhouse currently knows about", title)
-	}
-	return d.playLibraryItem(ctx, item)
-}
-
-// playLibraryItem sends item to the coordinator - never this player itself,
-// the same rule every other transport action follows (see setState) - with
-// the coordinator's own RINCON for PlayItem's queue path to build an
-// x-rincon-queue: URI from.
-func (d *Device) playLibraryItem(ctx context.Context, item sonos.Item) error {
+	// Sent to the coordinator - never this player itself, the same rule every
+	// other transport action follows - with the coordinator's own RINCON for
+	// PlayItem's queue path to build an x-rincon-queue: URI from.
 	client, coordinatorID, err := d.coordinatorFor(d.rincon)
 	if err != nil {
 		return err
@@ -571,34 +547,12 @@ func (d *Device) playLibraryItem(ctx context.Context, item sonos.Item) error {
 	return client.PlayItem(ctx, item, coordinatorID)
 }
 
+// addBattery puts the battery service on the root endpoint: charge is a
+// property of the whole device, not of the player endpoint. Charging is part
+// of services.Battery.
 func (d *Device) addBattery() {
-	d.battery = services.NewBattery("battery")
-	// Charging is not part of services.Battery, so it is added alongside
-	// Level on the same service - a device declares every attribute it will
-	// ever need up front, the same rule that governs services.
-	d.charging = attributes.NewBool("charging", clientsapi.Permissions_PERM_READONLY, attributes.Optional)
-	d.battery.AddAttribute(d.charging)
+	d.battery = services.NewBattery("")
 	d.dev.AddService(d.battery)
-}
-
-// actionHandler wraps a router so every service on this device reports
-// failures the same way: an offline player refuses up front rather than
-// timing out against an address nothing answers on, and everything else
-// gets sonos's fault translated into something a user can act on.
-func (d *Device) actionHandler(router actionRouter) services.ActionHandler {
-	return func(req *clientsapi.ActionRequest, _ func(*clientsapi.ActionResponse)) error {
-		if !d.dev.Online.Online.Get() {
-			return fmt.Errorf("%s is offline", d.dev.Info.Name.Get())
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
-		defer cancel()
-
-		err := router.handle(ctx, req)
-		if err != nil {
-			d.log.Warnf("action on %s failed: %s", req.GetServiceId(), err)
-		}
-		return describeActionError(err)
-	}
 }
 
 // Apply publishes one household reading onto the device's services.
@@ -616,7 +570,7 @@ func (d *Device) Apply(p household.Player) {
 		d.mu.Lock()
 		d.address = p.Address
 		d.mu.Unlock()
-		d.dev.Info.WebUrl.Set("http://" + p.Address + "/")
+		d.dev.Info.WebURL.Set("http://" + p.Address + "/")
 	}
 	if p.Name != "" {
 		// ZoneName is the authority - it follows a rename in the app
@@ -660,18 +614,18 @@ func (d *Device) setOffline(lastSeen time.Time) {
 // with no artist tag, must not go on showing the previous track's details:
 // once an Optional attribute has a value it cannot be hidden again, so empty
 // is the only honest way to say "not this time". Clearing artURL also stops
-// album_art serving a stale image on the next fetch.
+// art serving a stale image on the next fetch.
 func (d *Device) applyPlayback(p household.Player) {
-	d.state.Set(playbackState(p.Transport.State))
-	d.nowPlaying.Set(nowPlaying(p))
+	d.playback.State.Set(playbackState(p.Transport.State))
+	d.playback.NowPlaying.Set(nowPlaying(p))
 
 	var title, artist, album, artURL string
 	if p.Track != nil {
 		title, artist, album, artURL = p.Track.Title, p.Track.Artist, p.Track.Album, p.Track.AlbumArtURI
 	}
-	d.title.Set(title)
-	d.artist.Set(artist)
-	d.album.Set(album)
+	d.playback.Title.Set(title)
+	d.playback.Artist.Set(artist)
+	d.playback.Album.Set(album)
 	d.mu.Lock()
 	d.artURL = artURL
 	d.mu.Unlock()
@@ -683,11 +637,11 @@ func (d *Device) applyPlayback(p household.Player) {
 	if p.Position.Timed {
 		elapsed, duration = p.Position.Elapsed, p.Position.Duration
 	}
-	d.elapsed.Set(elapsed)
-	d.duration.Set(duration)
+	d.playback.Elapsed.Set(elapsed)
+	d.playback.Duration.Set(duration)
 }
 
-// playbackState maps sonos's UPnP transport state onto woodhouse's own
+// playbackState maps sonos's UPnP transport state onto the schema's
 // vocabulary. An unrecognised or not-yet-read state reads as stopped - the
 // safest default, since nothing here should claim to be playing something it
 // is not.
@@ -729,12 +683,19 @@ func nowPlaying(p household.Player) string {
 }
 
 func (d *Device) applyVolume(p household.Player) {
-	d.volumeLevel.Set(int64(p.Volume))
-	d.volumeMuted.Set(p.Muted)
+	d.volume.Level.Set(int64(p.Volume))
+	d.volume.Muted.Set(p.Muted)
+
+	d.mu.Lock()
+	grouped := d.grouped
+	d.mu.Unlock()
+	if !grouped {
+		d.mirrorGroupVolume()
+	}
 }
 
 func (d *Device) applySource(p household.Player) {
-	d.source.Value.Set(string(p.Media.Source()))
+	d.sourceValue.Set(string(p.Media.Source()))
 }
 
 func (d *Device) applyBattery(p household.Player) {
@@ -742,5 +703,5 @@ func (d *Device) applyBattery(p household.Player) {
 		return
 	}
 	d.battery.Level.Set(int64(p.Battery.Percent))
-	d.charging.Set(p.Battery.Charging)
+	d.battery.Charging.Set(p.Battery.Charging)
 }
