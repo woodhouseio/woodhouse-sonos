@@ -88,29 +88,47 @@ see the event notes below.
 
 ### What a player looks like in woodhouse
 
-| Service | What it carries |
-| --- | --- |
-| `info` | room name (renameable), model, serial, firmware, a link to the player's own page |
-| `online` | reachable or not, last seen |
-| `playback` | transport state, what is playing, position, skip, album art |
-| `volume` | this room's level and mute; the group's too, on a coordinator |
-| `source` | queue, radio, line-in, TV, or following another player |
-| `group` | which room this one is playing with, or standalone |
-| `battery` | portables only: level, and whether it is charging |
-| `favourites` | the household's Sonos favourites: pick one to play it here |
-| `playlists` | the household's Sonos playlists, the same way |
+Schema v2: endpoint `0` holds what is true of the whole device, endpoint `1`
+is the player. A player is one logical unit - one transport, one volume, one
+queue - so it has no reason for a second endpoint. A stereo pair or a bonded
+surround set is already one visible player to Sonos.
+
+| Endpoint | Service | What it carries |
+| --- | --- | --- |
+| `0` | `info` | room name (renameable), model, serial, firmware, a link to the player's own page |
+| `0` | `online` | reachable or not, last seen |
+| `0` | `battery` | portables only: level, and whether it is charging |
+| `1` | `media_playback` | state, title, artist, album, now playing, elapsed, duration, art; `play`, `pause`, `stop`, `next`, `previous` |
+| `1` | `volume` | this room's level and mute; the group's level and mute (feature `group`); `step(delta)` |
+| `1` | `media_sources` | the household's favourites then playlists; `play(id)` starts one here |
+| `1` | `group` (a `mode`) | which room this one is playing with, or standalone |
+| `1` | `source` (a `generic`) | queue, radio, line-in, TV, or following another player |
 
 **Only visible players become devices.** A bonded satellite, the silent half
 of a stereo pair and a BOOST all answer discovery like any other player, and
 none of them is a room anyone can address. The topology is what tells them
 apart.
 
-`source` is read-only in practice but not in the schema: selecting a source
-needs services this bridge does not speak, so every write is refused with a
-message saying so. The web UI will still draw it as a picker - see PLAN.md.
+`source` has no home in the v2 catalogue, so it stays a generic service with
+one read-only enum, `value`.
 
 Album art is pulled only when something asks for it, rather than pushed on
 every track change, which is what makes exposing it at all affordable.
+
+### Volume in a group
+
+`level` and `muted` are always this player's own, and are written to its own
+address. `group_level` and `group_muted` are the whole group's:
+
+- Every member of a group of two or more shows the same values, read from the
+  coordinator, and writes go to the coordinator whichever member is used.
+- A player on its own is a group of one, so they mirror its own level and
+  mute. That keeps them honest when a group dissolves, since an attribute that
+  has appeared cannot be hidden again.
+- `step(delta)` moves this player's own level, not the group's.
+- The group values are read when the topology changes, not on every
+  `GroupRenderingControl` change: nothing subscribes to that service, so a
+  group volume changed from the Sonos app shows up late.
 
 ### Identity
 
@@ -126,8 +144,11 @@ document, which can still be reporting the old name hours after a rename.
 
 Both lists are household-wide - `ContentDirectory` answers the same from
 every player - so the bridge reads them from whichever player is online,
-every five minutes, and offers the titles on every device as a write-only
-picker. Picking one starts it in that player's group. The lists are cached
+every five minutes, and lists them on every device in `media_sources`:
+favourites first, then playlists. Each entry's id is its `ContentDirectory`
+object ID (`FV:2/N` or `SQ:N`), which is a position in the player's own list,
+so an id is only as stable as the list. `play(id)` starts one in that player's
+group. The lists are cached
 under `sonos.library`, so a restart does not leave the pickers empty until a
 speaker answers.
 
