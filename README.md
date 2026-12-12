@@ -321,3 +321,11 @@ household remembers but cannot reach, which is how a switched-off speaker keeps
 its woodhouse device instead of disappearing; and portables report battery in
 the `MoreInfo` attribute (`BattPct`, `BattChg`, `BattTmp`) rather than through
 any service of their own.
+
+## Container image
+
+Releases (tags `v*`) are published to `ghcr.io/woodhouseio/woodhouse-sonos:<version>` (linux/amd64 and linux/arm64, `FROM scratch`, non-root uid 65532). The client manifest (`woodhouse-client.json`) is embedded as the OCI label `io.woodhouse.client`.
+
+- The store directory is `/data` (default `--store /data`); mount a volume there. `--addr` must be supplied.
+- Host networking is required: SSDP discovery replies and UPnP event callbacks from the players do not survive NAT (`--network host`).
+- Local build: `task image` builds on the Linux host named by `IMAGE_HOST` in `.env` (rsync, cross-compile, rootless podman via `nix shell`; no push).

@@ -1,0 +1,43 @@
+{
+  "id": "woodhouse-sonos",
+  "name": "Sonos",
+  "kind": "bridge",
+  "description": "Bridge Sonos players into Woodhouse: transport, volume, grouping and room names.",
+  "core_api": ">=2.0 <3",
+  "permissions": {
+    "network": "host",
+    "devices": []
+  },
+  "config_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "seed": {
+        "title": "Player addresses",
+        "description": "Optional. Addresses of Sonos players to start from, for networks where automatic discovery does not work (for example multicast blocked between VLANs). One reachable player is enough to find the whole household. When set, automatic discovery is skipped.",
+        "type": "array",
+        "items": {
+          "type": "string",
+          "title": "Player address",
+          "description": "IP address or host name of a Sonos player",
+          "minLength": 1
+        },
+        "uniqueItems": true,
+        "default": []
+      },
+      "debug": {
+        "title": "Debug logging",
+        "description": "Log extra detail, for troubleshooting.",
+        "type": "boolean",
+        "default": false
+      }
+    }
+  },
+  "companions": [],
+  "discover": {
+    "usb": [],
+    "mdns": [],
+    "ssdp": ["urn:schemas-upnp-org:device:ZonePlayer:1"]
+  }
+}
