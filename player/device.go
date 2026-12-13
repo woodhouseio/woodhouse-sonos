@@ -34,8 +34,8 @@ import (
 	"github.com/jimjibone/wh/v2/bridges/services"
 	"github.com/jimjibone/wh/v2/types"
 	clientsapi "github.com/jimjibone/woodhouse-api/go/v2/clients"
-	"github.com/jimjibone/woodhouse-sonos/household"
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/household"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 const (

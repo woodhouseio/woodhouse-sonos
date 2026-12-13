@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 var exampleFavourites = []sonos.Item{

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 // libraryKey is where the household's favourites and playlists are cached

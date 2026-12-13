@@ -8,6 +8,9 @@ vars:
   GOARCH:
     sh: go env GOARCH
   BUILD_DIR: "build-{{.GOOS}}-{{.GOARCH}}"
+  # Reported to core as the client version (main.version).
+  VERSION:
+    sh: v=$(git describe --tags --always --dirty 2>/dev/null || echo dev); echo "${v#v}"
 
 dotenv:
   - '.env'
@@ -69,7 +72,7 @@ tasks:
           cd {{.REMOTE_DIR}}
           mkdir -p dist/empty
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o dist/linux-$arch/woodhouse-sonos .
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=dev" -o dist/linux-$arch/woodhouse-sonos .
           done
           # FROM scratch pulls nothing, so an accept-all policy only satisfies podman.
           echo "{\"default\":[{\"type\":\"insecureAcceptAnything\"}]}" > dist/policy.json
@@ -107,7 +110,7 @@ tasks:
     requires:
       vars: [COMPONENT, PKG]
     cmds:
-      - go build -o {{.BUILD_DIR}}/{{.COMPONENT}}{{exeExt}} {{.PKG}}
+      - go build -ldflags "-X main.version={{.VERSION}}" -o {{.BUILD_DIR}}/{{.COMPONENT}}{{exeExt}} {{.PKG}}
 
   build-and-deploy-component:
     env:
@@ -124,6 +127,6 @@ tasks:
       - test "$DEPLOY_DIR"
       - test "$DEPLOY_GOOS"
       - test "$DEPLOY_GOARCH"
-      - go build -o {{.BUILD_DIR}}/{{.COMPONENT}}{{exeExt}} {{.PKG}}
+      - go build -ldflags "-X main.version={{.VERSION}}" -o {{.BUILD_DIR}}/{{.COMPONENT}}{{exeExt}} {{.PKG}}
       - rsync {{.BUILD_DIR}}/{{.COMPONENT}}{{exeExt}} $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_DIR/
       - ssh $DEPLOY_USER@$DEPLOY_HOST systemctl --user restart {{.COMPONENT}}.service

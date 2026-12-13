@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jimjibone/woodhouse-sonos/discovery"
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/discovery"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 const (

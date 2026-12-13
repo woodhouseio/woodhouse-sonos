@@ -4,7 +4,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 // playerRecord is a player's bookkeeping alongside its public Player state:

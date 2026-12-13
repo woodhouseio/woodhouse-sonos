@@ -3,7 +3,7 @@ package household
 import (
 	"context"
 
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 // subscriber is the part of sonos.Listener the model needs: subscribing one

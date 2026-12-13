@@ -8,7 +8,7 @@ import (
 
 	"github.com/jimjibone/wh/v2/bridges"
 	"github.com/jimjibone/wh/v2/clients"
-	"github.com/jimjibone/woodhouse-sonos/household"
+	"github.com/woodhouseio/woodhouse-sonos/household"
 )
 
 // newTestManager builds a Manager wired to a real bridge, which is safe to

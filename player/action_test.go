@@ -13,7 +13,7 @@ import (
 
 	clientsapi "github.com/jimjibone/woodhouse-api/go/v2/clients"
 	"github.com/jimjibone/woodhouse-api/values"
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 // stubSOAP answers every action with a bare success envelope and records the

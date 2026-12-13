@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 // actionTimeout bounds one user-initiated command. A transport call can wait

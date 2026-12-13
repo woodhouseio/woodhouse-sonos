@@ -20,9 +20,9 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/jimjibone/woodhouse-sonos/discovery"
-	"github.com/jimjibone/woodhouse-sonos/household"
-	"github.com/jimjibone/woodhouse-sonos/sonos"
+	"github.com/woodhouseio/woodhouse-sonos/discovery"
+	"github.com/woodhouseio/woodhouse-sonos/household"
+	"github.com/woodhouseio/woodhouse-sonos/sonos"
 )
 
 const usage = `usage: sonosctl [flags] [command [args]]

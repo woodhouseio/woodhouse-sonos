@@ -72,10 +72,10 @@ interesting.
 woodhouse-sonos --store ./sonos.db --addr core.example:4000
 ```
 
-`--store` and `--addr` are required. `--id` names the bridge to woodhouse
-(default `sonos`), `-v` turns on debug logging, and `--seed` names a player
-address to start from, repeatable, for a network where multicast does not
-carry.
+`--store` is required, and so is `--addr` unless `WOODHOUSE_CORE_ADDR` is set.
+`--id` names the bridge to woodhouse (default `$WOODHOUSE_CLIENT_ID`, else
+`sonos`), `-v` turns on debug logging, and `--seed` names a player address to
+start from, repeatable, for a network where multicast does not carry.
 
 Nothing else needs configuring: one reachable player enumerates the whole
 household, and everything after that arrives as events rather than being
@@ -85,6 +85,22 @@ polled for.
 way round. A player is handed a callback URL and POSTs to it when something
 changes, so a bridge NATed away from its own speakers gets no events at all -
 see the event notes below.
+
+### Installing from Woodhouse
+
+woodhouse-core can install this bridge as a container from its client store,
+and asks for the settings in `woodhouse-client.json` (`config_schema`). Inside
+the container the bridge reads its configuration from the environment:
+
+| Variable | Meaning |
+|---|---|
+| `WOODHOUSE_CORE_ADDR` | core address, e.g. `unix:///run/woodhouse/core.sock`; used when `--addr` is not given |
+| `WOODHOUSE_CLIENT_ID` | bridge ID; used when `--id` is not given |
+| `WOODHOUSE_PAIR_TOKEN_FILE` | file holding the install token, so the bridge pairs without a manual comparison |
+| `WOODHOUSE_CLIENT_CONFIG` | JSON of the settings entered at install: `seed` (array of player addresses) and `debug` (bool) |
+
+A flag set on the command line wins over `WOODHOUSE_CLIENT_CONFIG`, which wins
+over the built-in default.
 
 ### What a player looks like in woodhouse
 
@@ -326,6 +342,6 @@ any service of their own.
 
 Releases (tags `v*`) are published to `ghcr.io/woodhouseio/woodhouse-sonos:<version>` (linux/amd64 and linux/arm64, `FROM scratch`, non-root uid 65532). The client manifest (`woodhouse-client.json`) is embedded as the OCI label `io.woodhouse.client`.
 
-- The store directory is `/data` (default `--store /data`); mount a volume there. `--addr` must be supplied.
+- The store directory is `/data` (default `--store /data`); mount a volume there. `--addr` or `WOODHOUSE_CORE_ADDR` must be supplied.
 - Host networking is required: SSDP discovery replies and UPnP event callbacks from the players do not survive NAT (`--network host`).
 - Local build: `task image` builds on the Linux host named by `IMAGE_HOST` in `.env` (rsync, cross-compile, rootless podman via `nix shell`; no push).
