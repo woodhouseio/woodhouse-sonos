@@ -130,6 +130,13 @@ type Change struct {
 type Options struct {
 	// Seed are addresses to start from. Empty means discover.
 	Seed []string
+	// CallbackPort is the TCP port event callbacks are received on. 0 means
+	// an ephemeral port; set it when a firewall only allows declared ports.
+	CallbackPort int
+	// SearchPort is the local UDP port SSDP searches are sent from, which is
+	// also where players unicast their replies. 0 means an ephemeral port;
+	// set it when a firewall only allows declared ports.
+	SearchPort int
 	// SearchInterval is the rediscovery backstop. Default one minute, the
 	// way bravia sweeps: multicast is not reliable enough to be the only way
 	// a player is found.
@@ -303,7 +310,7 @@ func (h *Household) Run(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	})
-	if err := listener.Start(); err != nil {
+	if err := listener.StartOn(h.opts.CallbackPort); err != nil {
 		return fmt.Errorf("household: start listener: %w", err)
 	}
 	defer listener.Close()
@@ -355,7 +362,7 @@ func (h *Household) discoverAndApply(ctx context.Context) error {
 		return fmt.Errorf("no seed address answered")
 	}
 
-	players, err := discovery.Search(ctx, discovery.DefaultSearchTimeout)
+	players, err := discovery.SearchFrom(ctx, discovery.DefaultSearchTimeout, h.opts.SearchPort)
 	if err != nil {
 		return err
 	}

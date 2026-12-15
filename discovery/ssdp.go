@@ -119,12 +119,33 @@ var ErrNotZonePlayer = errors.New("discovery: device is not a Sonos ZonePlayer")
 // other, so the result is every player present, not every player worth showing
 // to a user. Sorting that out needs the zone group topology, which is a
 // separate step.
+//
+// The M-SEARCH socket takes an ephemeral local port, which suits a tool run by
+// hand. A host firewall that only opens declared ports drops the unicast
+// replies to such a socket; SearchFrom pins the port for that case.
 func Search(ctx context.Context, timeout time.Duration) ([]Player, error) {
+	return SearchFrom(ctx, timeout, 0)
+}
+
+// SearchFrom is Search with the M-SEARCH sent from a fixed local UDP port, so
+// that players' unicast replies can be allowed through a firewall. Port 0 means
+// an ephemeral port, exactly as Search.
+//
+// Every interface's socket binds the same port, which is fine as each is bound
+// to its own address. Two searches would clash on it, though, so searches with
+// a non-zero port are serialised: a second caller waits for the first to
+// finish (or for its own ctx to end). Other processes using the port, such as a
+// second copy of the bridge, are not protected against; the bind error names
+// the port.
+func SearchFrom(ctx context.Context, timeout time.Duration, port int) ([]Player, error) {
 	if timeout <= 0 {
 		timeout = DefaultSearchTimeout
 	}
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("discovery: invalid search port %d", port)
+	}
 
-	responses, err := search(ctx, timeout)
+	responses, err := search(ctx, timeout, port)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +187,13 @@ type searchResponse struct {
 // socket: a machine with more than one network - a wired host that also runs
 // docker or a VPN - otherwise sends the multicast wherever the routing table
 // happens to point, which is regularly not the network the speakers are on.
-func search(ctx context.Context, timeout time.Duration) ([]searchResponse, error) {
+func search(ctx context.Context, timeout time.Duration, port int) ([]searchResponse, error) {
+	release, err := acquirePort(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	sources, err := searchSources()
 	if err != nil {
 		return nil, err
@@ -188,7 +215,7 @@ func search(ctx context.Context, timeout time.Duration) ([]searchResponse, error
 		wg.Add(1)
 		go func(source netip.Addr) {
 			defer wg.Done()
-			responses, err := probe(ctx, source)
+			responses, err := probe(ctx, source, port)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -218,7 +245,7 @@ func search(ctx context.Context, timeout time.Duration) ([]searchResponse, error
 
 // probe runs one M-SEARCH conversation from a single local address. Players
 // reply by unicast to the source port, so the socket that sends also receives.
-func probe(ctx context.Context, source netip.Addr) ([]searchResponse, error) {
+func probe(ctx context.Context, source netip.Addr, port int) ([]searchResponse, error) {
 	group, err := net.ResolveUDPAddr("udp4", multicastAddr)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", multicastAddr, err)
@@ -227,9 +254,9 @@ func probe(ctx context.Context, source netip.Addr) ([]searchResponse, error) {
 	// Binding to the interface's own address is what pins the multicast to
 	// that interface. Joining the group is not needed: only the unicast
 	// replies matter here, not unsolicited NOTIFYs.
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: source.AsSlice()})
+	conn, err := listenProbe(source, port)
 	if err != nil {
-		return nil, fmt.Errorf("open SSDP socket: %w", err)
+		return nil, err
 	}
 	defer conn.Close()
 
@@ -277,6 +304,38 @@ func probe(ctx context.Context, source netip.Addr) ([]searchResponse, error) {
 		}
 		seen[response.id] = true
 		responses = append(responses, *response)
+	}
+}
+
+// listenProbe opens the M-SEARCH socket on source, on the given UDP port or an
+// ephemeral one if port is 0.
+func listenProbe(source netip.Addr, port int) (*net.UDPConn, error) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: source.AsSlice(), Port: port})
+	if err != nil {
+		if port != 0 {
+			return nil, fmt.Errorf("open SSDP socket on %s UDP port %d: %w", source, port, err)
+		}
+		return nil, fmt.Errorf("open SSDP socket: %w", err)
+	}
+	return conn, nil
+}
+
+// fixedPortLock serialises searches that use a fixed port, which would
+// otherwise fail to bind each other's sockets. It is a one-slot channel rather
+// than a sync.Mutex so a waiting search can give up when its ctx ends.
+var fixedPortLock = make(chan struct{}, 1)
+
+// acquirePort takes the fixed-port lock for a non-zero port and returns the
+// function that releases it. Port 0 needs no lock.
+func acquirePort(ctx context.Context, port int) (func(), error) {
+	if port == 0 {
+		return func() {}, nil
+	}
+	select {
+	case fixedPortLock <- struct{}{}:
+		return func() { <-fixedPortLock }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("discovery: waiting for SSDP search port %d: %w", port, ctx.Err())
 	}
 }
 

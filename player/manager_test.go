@@ -24,7 +24,7 @@ func newTestManager(t *testing.T) *Manager {
 			ClientID:   "test",
 		},
 	})
-	m := NewManager(bridge, store, nil)
+	m := NewManager(bridge, store, nil, 0, 0)
 	m.log = testLog()
 	return m
 }

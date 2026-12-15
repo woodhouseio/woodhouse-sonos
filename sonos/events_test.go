@@ -3,6 +3,7 @@ package sonos
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -371,5 +372,34 @@ func TestEventSourceAbsent(t *testing.T) {
 	}
 	if _, ok := event.Source(); ok {
 		t.Error("Source() reported a change the event does not carry")
+	}
+}
+
+func TestListenerStartOnFixedPort(t *testing.T) {
+	probe, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+
+	listener := NewListener(func(*Event) {})
+	if err := listener.StartOn(port); err != nil {
+		t.Fatalf("StartOn(%d): %v", port, err)
+	}
+	defer listener.Close()
+	if got := listener.Port(); got != port {
+		t.Fatalf("Port() = %d, want %d", got, port)
+	}
+
+	// A second listener on the same port fails, naming it.
+	other := NewListener(func(*Event) {})
+	err = other.StartOn(port)
+	if err == nil {
+		other.Close()
+		t.Fatal("second StartOn: want error")
+	}
+	if !strings.Contains(err.Error(), strconv.Itoa(port)) {
+		t.Fatalf("error %q does not name port %d", err, port)
 	}
 }

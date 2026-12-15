@@ -312,7 +312,9 @@ milliseconds instead of on the next sweep, and a household of any size costs
 nothing while it is quiet.
 
 - **The callback has to be reachable from the player.** The listener serves on
-  an ephemeral port on every interface, and the callback host is the address
+  an ephemeral port on every interface (the bridge binary uses fixed TCP 3500
+  instead, and sends SSDP searches from fixed UDP 1901, so a host firewall can
+  allow both from the players' network), and the callback host is the address
   this machine has *on the route to that player*, taken from the routing table
   rather than assumed - a bridge host with a VPN up would otherwise hand out an
   address the speaker cannot answer. A bridge behind NAT from its own speakers

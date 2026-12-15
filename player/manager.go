@@ -60,8 +60,9 @@ type Manager struct {
 
 // NewManager builds a Manager that registers what the household finds with
 // bridge. seed is passed straight through to household.Options.Seed, for
-// when multicast discovery is unreliable.
-func NewManager(bridge *bridges.Bridge, store Store, seed []string) *Manager {
+// when multicast discovery is unreliable. callbackPort and searchPort are the
+// fixed TCP event-callback and UDP SSDP-search ports, 0 for ephemeral.
+func NewManager(bridge *bridges.Bridge, store Store, seed []string, callbackPort, searchPort int) *Manager {
 	m := &Manager{
 		bridge:     bridge,
 		store:      store,
@@ -71,8 +72,10 @@ func NewManager(bridge *bridges.Bridge, store Store, seed []string) *Manager {
 		known:      make(map[string]Known),
 	}
 	m.household = household.New(household.Options{
-		Seed: seed,
-		Logf: m.log.Warnf,
+		Seed:         seed,
+		CallbackPort: callbackPort,
+		SearchPort:   searchPort,
+		Logf:         m.log.Warnf,
 	})
 	// Registered before Run, as household.OnChange requires, so nothing
 	// emitted during the initial discovery is missed.

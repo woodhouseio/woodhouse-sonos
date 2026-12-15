@@ -160,14 +160,26 @@ func NewListener(handler func(*Event)) *Listener {
 // interface. The port has to be reachable from the players themselves, which
 // rules out running behind a NAT they cannot see through.
 func (l *Listener) Start() error {
+	return l.StartOn(0)
+}
+
+// StartOn is Start on a fixed TCP port, so a host firewall can allow the
+// callbacks in. Port 0 picks an ephemeral port.
+func (l *Listener) StartOn(port int) error {
+	if port < 0 || port > 65535 {
+		return fmt.Errorf("sonos: invalid callback port %d", port)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.listener != nil {
 		return errors.New("sonos: listener already started")
 	}
 
-	tcp, err := net.Listen("tcp", ":0")
+	tcp, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
+		if port != 0 {
+			return fmt.Errorf("open callback listener on TCP port %d: %w", port, err)
+		}
 		return fmt.Errorf("open callback listener: %w", err)
 	}
 	l.listener = tcp

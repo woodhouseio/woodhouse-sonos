@@ -28,6 +28,17 @@ var version = "dev"
 // WOODHOUSE_CLIENT_ID is set.
 const defaultClientID = "sonos"
 
+// Fixed ports, so a host firewall that only opens declared ports lets the
+// players' traffic back in. These must match permissions.ports in
+// woodhouse-client.json.
+const (
+	// eventCallbackPort is the TCP port players send UPnP event NOTIFYs to.
+	eventCallbackPort = 3500
+	// ssdpSearchPort is the UDP port SSDP searches are sent from, which is
+	// where players unicast their replies.
+	ssdpSearchPort = 1901
+)
+
 // Settings are the user-configurable options, matching config_schema in
 // woodhouse-client.json. An installed bridge gets them as JSON in
 // WOODHOUSE_CLIENT_CONFIG; a command-line flag that is set wins over it.
@@ -140,7 +151,7 @@ func run(args *cli.Context) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	manager := player.NewManager(bridge, store, set.Seed)
+	manager := player.NewManager(bridge, store, set.Seed, eventCallbackPort, ssdpSearchPort)
 	go manager.Run(ctx)
 
 	go func() {

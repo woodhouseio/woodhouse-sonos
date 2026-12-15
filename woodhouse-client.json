@@ -6,7 +6,11 @@
   "core_api": ">=2.0 <3",
   "permissions": {
     "network": "host",
-    "devices": []
+    "devices": [],
+    "ports": [
+      { "protocol": "tcp", "port": 3500, "description": "Event callbacks from Sonos players" },
+      { "protocol": "udp", "port": 1901, "description": "Discovery replies from Sonos players" }
+    ]
   },
   "config_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -6,8 +6,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // descriptionXML is the shape a player actually serves, trimmed to the parts
@@ -195,5 +198,116 @@ func TestAddressFromLocationDefaultsToControlPort(t *testing.T) {
 	}
 	if address != "192.0.2.10:1400" {
 		t.Errorf("address = %q", address)
+	}
+}
+
+// freeUDPPort finds a port that was free a moment ago.
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("find free port: %v", err)
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).Port
+}
+
+func TestListenProbeFixedPort(t *testing.T) {
+	port := freeUDPPort(t)
+	source := netip.MustParseAddr("127.0.0.1")
+	conn, err := listenProbe(source, port)
+	if err != nil {
+		t.Fatalf("listenProbe: %v", err)
+	}
+	defer conn.Close()
+	if got := conn.LocalAddr().(*net.UDPAddr).Port; got != port {
+		t.Fatalf("bound port %d, want %d", got, port)
+	}
+
+	// A second bind of the same address and port must fail, naming the port.
+	_, err = listenProbe(source, port)
+	if err == nil {
+		t.Fatal("second bind: want error")
+	}
+	if !strings.Contains(err.Error(), strconv.Itoa(port)) {
+		t.Fatalf("error %q does not name port %d", err, port)
+	}
+}
+
+func TestListenProbeEphemeralByDefault(t *testing.T) {
+	conn, err := listenProbe(netip.MustParseAddr("127.0.0.1"), 0)
+	if err != nil {
+		t.Fatalf("listenProbe: %v", err)
+	}
+	defer conn.Close()
+	if conn.LocalAddr().(*net.UDPAddr).Port == 0 {
+		t.Fatal("no port assigned")
+	}
+}
+
+func TestAcquirePortSerialisesFixedPorts(t *testing.T) {
+	ctx := context.Background()
+
+	// Port 0 never blocks, however many hold it.
+	for range 3 {
+		release, err := acquirePort(ctx, 0)
+		if err != nil {
+			t.Fatalf("acquirePort(0): %v", err)
+		}
+		defer release()
+	}
+
+	release, err := acquirePort(ctx, 1901)
+	if err != nil {
+		t.Fatalf("acquirePort: %v", err)
+	}
+
+	// A second caller waits, and gives up when its context ends.
+	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := acquirePort(waitCtx, 1901); err == nil {
+		t.Fatal("second acquire while held: want error")
+	} else if !strings.Contains(err.Error(), "1901") {
+		t.Fatalf("error %q does not name the port", err)
+	}
+
+	// Once released, the next caller gets in.
+	release()
+	next, err := acquirePort(ctx, 1901)
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	next()
+}
+
+func TestAcquirePortHandsOverToWaiter(t *testing.T) {
+	ctx := context.Background()
+	release, err := acquirePort(ctx, 1901)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		r, err := acquirePort(ctx, 1901)
+		if err == nil {
+			r()
+		}
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waiter: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter never acquired the port: deadlock")
+	}
+}
+
+func TestSearchFromRejectsBadPort(t *testing.T) {
+	if _, err := SearchFrom(context.Background(), time.Second, 70000); err == nil {
+		t.Fatal("want error for port 70000")
 	}
 }
